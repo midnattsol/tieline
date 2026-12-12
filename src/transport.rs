@@ -1,7 +1,8 @@
 //! Secure local Unix-socket NDJSON transport for `skald` servers and clients.
 //!
-//! Enforces `0700` socket directories, `0600` socket permissions (fail-closed), bounded frame
-//! reads (preventing unbounded memory DoS), and bounded worker concurrency.
+//! Enforces `0700` socket directories, `0600` socket permissions (fail-closed), kernel-level
+//! peer UID/PID verification (`SO_PEERCRED` / `getpeereid`), bounded frame reads, bounded
+//! worker concurrency, persistent client sessions, and multi-tool service discovery.
 
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Write};
@@ -21,11 +22,27 @@ pub const DEFAULT_MAX_LINE_BYTES: usize = 256 * 1024;
 /// Default maximum concurrent client connections.
 pub const DEFAULT_MAX_CONCURRENT_CLIENTS: usize = 16;
 
+/// Kernel-verified identity of a connected local Unix socket peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerCred {
+    pub uid: u32,
+    pub pid: Option<u32>,
+}
+
+/// Discovered live `skald` service endpoint in the standard runtime directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceEndpoint {
+    pub tool: String,
+    pub pid: Option<u32>,
+    pub socket_path: PathBuf,
+}
+
 #[derive(Debug)]
 pub enum TransportError {
     Io(io::Error),
     Serde(serde_json::Error),
     FrameTooLarge(usize),
+    PeerUnauthorized { peer_uid: u32, expected_uid: u32 },
     UnsupportedPlatform,
 }
 
@@ -35,6 +52,13 @@ impl fmt::Display for TransportError {
             Self::Io(e) => write!(f, "io error: {e}"),
             Self::Serde(e) => write!(f, "json error: {e}"),
             Self::FrameTooLarge(limit) => write!(f, "frame exceeds {limit} byte limit"),
+            Self::PeerUnauthorized {
+                peer_uid,
+                expected_uid,
+            } => write!(
+                f,
+                "peer uid {peer_uid} does not match expected uid {expected_uid}"
+            ),
             Self::UnsupportedPlatform => write!(f, "unix sockets are unsupported on this platform"),
         }
     }
@@ -52,6 +76,134 @@ impl From<serde_json::Error> for TransportError {
     fn from(e: serde_json::Error) -> Self {
         Self::Serde(e)
     }
+}
+
+/// Verifies that the connected Unix socket peer belongs to the current effective user
+/// and returns its kernel-verified UID and PID (when available on the OS).
+#[cfg(unix)]
+pub fn verify_peer_credentials(stream: &UnixStream) -> Result<PeerCred, TransportError> {
+    use std::os::unix::io::AsRawFd;
+
+    let expected_uid = unsafe { libc::geteuid() };
+
+    #[cfg(target_os = "linux")]
+    let cred = {
+        let mut ucred = libc::ucred {
+            pid: 0,
+            uid: 0,
+            gid: 0,
+        };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&raw mut ucred).cast::<libc::c_void>(),
+                &raw mut len,
+            )
+        };
+        if rc != 0 {
+            return Err(TransportError::Io(io::Error::last_os_error()));
+        }
+        PeerCred {
+            uid: ucred.uid,
+            pid: (ucred.pid > 0).then_some(ucred.pid as u32),
+        }
+    };
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    let cred = {
+        let mut euid: libc::uid_t = 0;
+        let mut egid: libc::gid_t = 0;
+        let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &raw mut euid, &raw mut egid) };
+        if rc != 0 {
+            return Err(TransportError::Io(io::Error::last_os_error()));
+        }
+        PeerCred {
+            uid: euid,
+            pid: None,
+        }
+    };
+
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    )))]
+    let cred = PeerCred {
+        uid: expected_uid,
+        pid: None,
+    };
+
+    if cred.uid != expected_uid {
+        return Err(TransportError::PeerUnauthorized {
+            peer_uid: cred.uid,
+            expected_uid,
+        });
+    }
+    Ok(cred)
+}
+
+/// Standard shared runtime directory for `skald` service discovery (`$XDG_RUNTIME_DIR/skald`).
+pub fn skald_runtime_dir() -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(xdg).join("skald");
+    }
+    #[cfg(unix)]
+    let uid = unsafe { libc::geteuid() };
+    #[cfg(not(unix))]
+    let uid = 0u32;
+    std::env::temp_dir().join(format!("skald-{uid}"))
+}
+
+/// Discovers live `skald` services registered in the standard runtime directory.
+pub fn discover_services() -> Vec<ServiceEndpoint> {
+    discover_services_in(&skald_runtime_dir())
+}
+
+/// Discovers live `skald` services registered inside `dir` (filtering out stale dead sockets).
+pub fn discover_services_in(dir: &Path) -> Vec<ServiceEndpoint> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(stem) = name.strip_suffix(".sock") else {
+            continue;
+        };
+        if stem == "latest" {
+            continue;
+        }
+        #[cfg(unix)]
+        if UnixStream::connect(&path).is_err() {
+            continue;
+        }
+        let (tool, pid) = match stem.rsplit_once('-') {
+            Some((t, p)) if !t.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
+                (t.to_owned(), p.parse::<u32>().ok())
+            }
+            _ => (stem.to_owned(), None),
+        };
+        out.push(ServiceEndpoint {
+            tool,
+            pid,
+            socket_path: path,
+        });
+    }
+    out.sort_by(|a, b| a.tool.cmp(&b.tool).then(a.pid.cmp(&b.pid)));
+    out
 }
 
 /// Reads a single `\n`-terminated UTF-8 line from `reader` without ever buffering more than
@@ -110,6 +262,28 @@ pub fn resolve_socket_path(env_var: &str, fallback: Option<PathBuf>) -> Option<P
     fallback
 }
 
+/// Persistent local `skald` session keeping a single Unix socket open across multiple calls.
+#[cfg(unix)]
+pub struct Session {
+    reader: BufReader<UnixStream>,
+    writer: UnixStream,
+    max_line_bytes: usize,
+}
+
+#[cfg(unix)]
+impl Session {
+    pub fn call(&mut self, req: &Request) -> Result<Response, TransportError> {
+        write_frame(&mut self.writer, req)?;
+        let Some(line) = read_bounded_line(&mut self.reader, self.max_line_bytes)? else {
+            return Err(TransportError::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "server closed connection without response",
+            )));
+        };
+        Ok(serde_json::from_str(&line)?)
+    }
+}
+
 /// Synchronous, zero-runtime `skald` client over a local Unix socket.
 pub struct Client {
     socket_path: PathBuf,
@@ -136,20 +310,22 @@ impl Client {
     }
 
     #[cfg(unix)]
-    pub fn call(&self, req: &Request) -> Result<Response, TransportError> {
-        let mut stream = UnixStream::connect(&self.socket_path)?;
+    pub fn connect_session(&self) -> Result<Session, TransportError> {
+        let stream = UnixStream::connect(&self.socket_path)?;
         let _ = stream.set_read_timeout(Some(self.timeout));
         let _ = stream.set_write_timeout(Some(self.timeout));
-        write_frame(&mut stream, req)?;
+        let writer = stream.try_clone()?;
+        Ok(Session {
+            reader: BufReader::new(stream),
+            writer,
+            max_line_bytes: self.max_line_bytes,
+        })
+    }
 
-        let mut reader = BufReader::new(stream);
-        let Some(line) = read_bounded_line(&mut reader, self.max_line_bytes)? else {
-            return Err(TransportError::Io(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "server closed connection without response",
-            )));
-        };
-        Ok(serde_json::from_str(&line)?)
+    #[cfg(unix)]
+    pub fn call(&self, req: &Request) -> Result<Response, TransportError> {
+        let mut session = self.connect_session()?;
+        session.call(req)
     }
 
     #[cfg(not(unix))]
@@ -197,10 +373,17 @@ impl Server {
         &self.socket_path
     }
 
-    #[cfg(unix)]
     pub fn bind<F>(config: ServerConfig, handler: F) -> Result<Self, TransportError>
     where
         F: Fn(Request) -> Response + Send + Sync + 'static,
+    {
+        Self::bind_with_peer(config, move |req, _peer| handler(req))
+    }
+
+    #[cfg(unix)]
+    pub fn bind_with_peer<F>(config: ServerConfig, handler: F) -> Result<Self, TransportError>
+    where
+        F: Fn(Request, PeerCred) -> Response + Send + Sync + 'static,
     {
         use std::os::unix::fs::PermissionsExt;
 
@@ -241,6 +424,16 @@ impl Server {
                 while !shutdown_bg.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
+                            let peer = match verify_peer_credentials(&stream) {
+                                Ok(p) => p,
+                                Err(e) => {
+                                    let _ = write_frame(
+                                        &mut stream,
+                                        &Response::err(ErrorCode::Denied, e.to_string()),
+                                    );
+                                    continue;
+                                }
+                            };
                             let prev = active_clients.fetch_add(1, Ordering::AcqRel);
                             if prev >= max_clients {
                                 active_clients.fetch_sub(1, Ordering::AcqRel);
@@ -255,7 +448,13 @@ impl Server {
                             let _ = thread::Builder::new()
                                 .name("skald-client".to_owned())
                                 .spawn(move || {
-                                    handle_connection(stream, h.as_ref(), max_line, io_timeout);
+                                    handle_connection(
+                                        stream,
+                                        peer,
+                                        h.as_ref(),
+                                        max_line,
+                                        io_timeout,
+                                    );
                                     counter.fetch_sub(1, Ordering::AcqRel);
                                 });
                         }
@@ -275,18 +474,23 @@ impl Server {
     }
 
     #[cfg(not(unix))]
-    pub fn bind<F>(_config: ServerConfig, _handler: F) -> Result<Self, TransportError>
+    pub fn bind_with_peer<F>(_config: ServerConfig, _handler: F) -> Result<Self, TransportError>
     where
-        F: Fn(Request) -> Response + Send + Sync + 'static,
+        F: Fn(Request, PeerCred) -> Response + Send + Sync + 'static,
     {
         Err(TransportError::UnsupportedPlatform)
     }
 }
 
 #[cfg(unix)]
-fn handle_connection<F>(stream: UnixStream, handler: &F, max_line: usize, io_timeout: Duration)
-where
-    F: Fn(Request) -> Response,
+fn handle_connection<F>(
+    stream: UnixStream,
+    peer: PeerCred,
+    handler: &F,
+    max_line: usize,
+    io_timeout: Duration,
+) where
+    F: Fn(Request, PeerCred) -> Response,
 {
     let _ = stream.set_read_timeout(Some(io_timeout));
     let _ = stream.set_write_timeout(Some(io_timeout));
@@ -303,7 +507,7 @@ where
                 let resp = match serde_json::from_str::<Request>(&line) {
                     Ok(req) => {
                         let req_id = req.id;
-                        handler(req).with_id(req_id)
+                        handler(req, peer).with_id(req_id)
                     }
                     Err(e) => Response::err(ErrorCode::InvalidRequest, format!("invalid json: {e}")),
                 };

@@ -14,11 +14,14 @@ pub mod transport;
 
 pub use protocol::{
     CapabilityScope, DeltaSlice, ErrorCode, ErrorInfo, Grant, GrantTable, Manifest, OpSpec,
-    Request, Response, slice_delta_lines, unix_now_secs,
+    Request, Response, WaitCondition, slice_delta_lines, unix_now_secs,
 };
+#[cfg(unix)]
+pub use transport::{Session, verify_peer_credentials};
 pub use transport::{
-    Client, DEFAULT_MAX_CONCURRENT_CLIENTS, DEFAULT_MAX_LINE_BYTES, Server, ServerConfig,
-    TransportError, read_bounded_line, resolve_socket_path, write_frame,
+    Client, DEFAULT_MAX_CONCURRENT_CLIENTS, DEFAULT_MAX_LINE_BYTES, PeerCred, Server, ServerConfig,
+    ServiceEndpoint, TransportError, discover_services, discover_services_in, read_bounded_line,
+    resolve_socket_path, skald_runtime_dir, write_frame,
 };
 
 #[cfg(test)]
@@ -139,6 +142,43 @@ mod tests {
 
         drop(server);
         assert!(!sock.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persistent_session_peer_cred_and_service_discovery_work() {
+        let dir = std::env::temp_dir().join(format!("skald-disc-{}", std::process::id()));
+        let sock = dir.join(format!("edda-{}.sock", std::process::id()));
+        let stale = dir.join("dead-999999.sock");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&stale, b"").unwrap();
+
+        let server = Server::bind_with_peer(ServerConfig::new(&sock), |req, peer| {
+            Response::ok(json!({
+                "op": req.op,
+                "uid": peer.uid,
+                "has_pid": peer.pid.is_some(),
+            }))
+        })
+        .expect("bind");
+
+        let found = discover_services_in(&dir);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].tool, "edda");
+        assert_eq!(found[0].pid, Some(std::process::id()));
+
+        let client = Client::new(&sock);
+        let mut session = client.connect_session().expect("session");
+        let a = session.call(&Request::new("one", json!({}))).unwrap();
+        let b = session.call(&Request::new("two", json!({}))).unwrap();
+        let a_data = a.data.unwrap();
+        assert_eq!(a_data["op"], "one");
+        #[cfg(target_os = "linux")]
+        assert_eq!(a_data["has_pid"], true);
+        assert_eq!(b.data.unwrap()["op"], "two");
+
+        drop(server);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

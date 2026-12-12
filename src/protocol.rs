@@ -8,6 +8,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Event condition for blocking `wait` operations (eliminates agent polling loops).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WaitCondition {
+    /// Resolves when the target stops active work / returns to idle.
+    Idle,
+    /// Resolves when the target waits for interactive confirmation or password input.
+    NeedsInput,
+    /// Resolves when new output contains the given case-insensitive substring.
+    Match { pattern: String },
+}
+
 /// Compact 1-line operation descriptor (avoids multi-KB JSON Schema bloat in LLM context).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpSpec {
