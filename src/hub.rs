@@ -1,0 +1,206 @@
+//! Multi-service `Hub` / router for AI agent harnesses (e.g. Cynamon).
+//!
+//! Discovers live local `skald` services, caches their `Manifest` (including `workspace`),
+//! generates combined compact LLM instructions, and routes calls through an optional
+//! harness-supplied authorization hook.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde_json::json;
+
+use crate::protocol::{ErrorCode, Manifest, OpSpec, Request, Response};
+use crate::transport::{Client, ServiceEndpoint, discover_services, discover_services_in};
+
+/// A discovered live `skald` service with its cached `Manifest`.
+#[derive(Debug, Clone)]
+pub struct HubService {
+    /// Stable routing key (e.g. `"edda"` when unique, or `"edda@1234"` when multiple instances exist).
+    pub id: String,
+    pub endpoint: ServiceEndpoint,
+    pub manifest: Manifest,
+}
+
+/// Multi-service `skald` router for harnesses.
+#[derive(Debug, Default)]
+pub struct Hub {
+    services: Vec<HubService>,
+    timeout: Duration,
+}
+
+impl Hub {
+    pub fn new() -> Self {
+        Self {
+            services: Vec::new(),
+            timeout: Duration::from_secs(30),
+        }
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Scans the standard `$XDG_RUNTIME_DIR/skald` directory, queries `"describe"` on each live
+    /// service, and refreshes the cached service table.
+    pub fn refresh(&mut self) -> usize {
+        let endpoints = discover_services();
+        self.load_endpoints(endpoints)
+    }
+
+    /// Scans a specific directory `dir` (useful for tests or custom runtime dirs).
+    pub fn refresh_in(&mut self, dir: &Path) -> usize {
+        let endpoints = discover_services_in(dir);
+        self.load_endpoints(endpoints)
+    }
+
+    /// Registers a single known socket path directly (e.g. `$EDDA_SOCKET`) by querying `"describe"`.
+    pub fn register_socket(&mut self, tool: impl Into<String>, socket_path: PathBuf) -> bool {
+        let endpoint = ServiceEndpoint {
+            tool: tool.into(),
+            pid: None,
+            socket_path,
+        };
+        if let Some(manifest) = self.fetch_manifest(&endpoint) {
+            let id = endpoint.tool.clone();
+            self.services.retain(|s| s.endpoint.socket_path != endpoint.socket_path);
+            self.services.push(HubService {
+                id,
+                endpoint,
+                manifest,
+            });
+            self.disambiguate_ids();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn services(&self) -> &[HubService] {
+        &self.services
+    }
+
+    /// Finds a service by its exact routing `id` (e.g. `"edda"` or `"edda@1234"`), or by tool name
+    /// when unambiguous.
+    pub fn find(&self, service: &str) -> Option<&HubService> {
+        self.services
+            .iter()
+            .find(|s| s.id == service)
+            .or_else(|| self.services.iter().find(|s| s.endpoint.tool == service))
+    }
+
+    /// Picks the best matching service for `tool` and `workspace` (matching exact or prefix
+    /// workspace path first, then falling back to the first instance of `tool`).
+    pub fn select_for_workspace(&self, tool: &str, workspace: &str) -> Option<&HubService> {
+        let norm = workspace.trim_end_matches('/');
+        self.services
+            .iter()
+            .filter(|s| s.endpoint.tool == tool)
+            .find(|s| {
+                s.manifest
+                    .workspace
+                    .as_deref()
+                    .map(|w| w.trim_end_matches('/'))
+                    .is_some_and(|w| w == norm || w.starts_with(norm) || norm.starts_with(w))
+            })
+            .or_else(|| self.services.iter().find(|s| s.endpoint.tool == tool))
+    }
+
+    /// Generates combined compact LLM instructions for all discovered services (~70 tokens each).
+    pub fn compact_instructions(&self) -> String {
+        if self.services.is_empty() {
+            return "No local skald services currently discovered.\n".to_owned();
+        }
+        let mut out = String::new();
+        for svc in &self.services {
+            out.push_str(&format!("## service: {}\n", svc.id));
+            out.push_str(&svc.manifest.to_compact_text());
+        }
+        out
+    }
+
+    /// Routes a `Request` to `service` without an external authorization hook.
+    pub fn call(&self, service: &str, req: &Request) -> Response {
+        self.call_with_auth(service, req, |_, _, _| Ok(()))
+    }
+
+    /// Routes a `Request` to `service`, running `authorize(&service, req, op_spec)` first so the
+    /// host harness can enforce its own permission prompts / `GrantTable` before touching the socket.
+    pub fn call_with_auth<F>(&self, service: &str, req: &Request, mut authorize: F) -> Response
+    where
+        F: FnMut(&HubService, &Request, Option<&OpSpec>) -> Result<(), String>,
+    {
+        let Some(svc) = self.find(service) else {
+            return Response::err(
+                ErrorCode::NotFound,
+                format!("skald service '{service}' not found"),
+            )
+            .with_id(req.id);
+        };
+        let op_spec = svc.manifest.ops.iter().find(|o| o.op == req.op);
+        if let Err(reason) = authorize(svc, req, op_spec) {
+            return Response::err(ErrorCode::Denied, reason).with_id(req.id);
+        }
+
+        let client = Client::new(&svc.endpoint.socket_path).with_timeout(self.timeout);
+        match client.call(req) {
+            Ok(resp) => resp,
+            Err(e) => Response::err(ErrorCode::Internal, e.to_string()).with_id(req.id),
+        }
+    }
+
+    /// Cancels an in-flight blocking request (`target_id`) on `service`.
+    pub fn cancel(&self, service: &str, target_id: u64) -> Response {
+        self.call(service, &Request::cancel(target_id))
+    }
+
+    fn load_endpoints(&mut self, endpoints: Vec<ServiceEndpoint>) -> usize {
+        self.services.clear();
+        for endpoint in endpoints {
+            if let Some(manifest) = self.fetch_manifest(&endpoint) {
+                let id = endpoint.tool.clone();
+                self.services.push(HubService {
+                    id,
+                    endpoint,
+                    manifest,
+                });
+            }
+        }
+        self.disambiguate_ids();
+        self.services.len()
+    }
+
+    fn fetch_manifest(&self, endpoint: &ServiceEndpoint) -> Option<Manifest> {
+        let client = Client::new(&endpoint.socket_path)
+            .with_timeout(self.timeout.min(Duration::from_secs(2)));
+        let resp = client.call(&Request::new("describe", json!({}))).ok()?;
+        if !resp.ok {
+            return None;
+        }
+        let data = resp.data?;
+        // Support both `{ "manifest": { ... } }` (Edda style) and direct `Manifest` JSON.
+        if let Some(m) = data.get("manifest")
+            && let Ok(parsed) = serde_json::from_value::<Manifest>(m.clone())
+        {
+            return Some(parsed);
+        }
+        serde_json::from_value::<Manifest>(data).ok()
+    }
+
+    fn disambiguate_ids(&mut self) {
+        let mut counts = std::collections::HashMap::<String, usize>::new();
+        for s in &self.services {
+            *counts.entry(s.endpoint.tool.clone()).or_insert(0) += 1;
+        }
+        for (idx, s) in self.services.iter_mut().enumerate() {
+            if counts.get(&s.endpoint.tool).copied().unwrap_or(0) > 1 {
+                s.id = match s.endpoint.pid {
+                    Some(pid) => format!("{}@{pid}", s.endpoint.tool),
+                    None => format!("{}#{idx}", s.endpoint.tool),
+                };
+            } else {
+                s.id = s.endpoint.tool.clone();
+            }
+        }
+    }
+}

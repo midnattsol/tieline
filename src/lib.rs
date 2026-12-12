@@ -9,9 +9,13 @@
 //! - **Per-resource capability grants** (`ReadOnly` / `ReadWrite` with optional TTL expiration).
 //! - **Hardened Unix-socket transport** (`0700` dir, `0600` socket, bounded line reads, bounded concurrency).
 
+pub mod hub;
+#[cfg(feature = "mcp-bridge")]
+pub mod mcp_bridge;
 pub mod protocol;
 pub mod transport;
 
+pub use hub::{Hub, HubService};
 pub use protocol::{
     CapabilityScope, DeltaSlice, ErrorCode, ErrorInfo, Event, Grant, GrantTable, Manifest, OpSpec,
     Request, Response, StreamFrame, WaitCondition, slice_delta_lines, unix_now_secs,
@@ -325,6 +329,146 @@ mod tests {
         let wait_resp = waiter.join().unwrap();
         assert!(!wait_resp.ok);
         assert_eq!(wait_resp.error.unwrap().code, ErrorCode::Cancelled);
+
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hub_discovers_selects_workspace_and_enforces_auth_hook() {
+        let dir = std::env::temp_dir().join(format!("skald-hub-{}", std::process::id()));
+        let sock = dir.join(format!("edda-{}.sock", std::process::id()));
+
+        let manifest = Manifest::new(
+            "edda",
+            "0.1.0",
+            vec![
+                OpSpec {
+                    op: "list".to_owned(),
+                    usage: "list".to_owned(),
+                    summary: "List panes".to_owned(),
+                    requires_write: false,
+                    params_schema: None,
+                },
+                OpSpec {
+                    op: "send".to_owned(),
+                    usage: "send <id> <text>".to_owned(),
+                    summary: "Send text".to_owned(),
+                    requires_write: true,
+                    params_schema: None,
+                },
+            ],
+        )
+        .with_workspace("/home/user/cynamon");
+
+        let m_clone = manifest.clone();
+        let server = Server::bind(ServerConfig::new(&sock), move |req| match req.op.as_str() {
+            "describe" => Response::ok(json!({ "manifest": m_clone })),
+            "list" => Response::ok(json!({ "panes": [1, 2] })),
+            "send" => Response::ok(json!({ "sent": true })),
+            _ => Response::err(ErrorCode::NotFound, "unknown"),
+        })
+        .expect("bind");
+
+        let mut hub = Hub::new();
+        assert_eq!(hub.refresh_in(&dir), 1);
+        let picked = hub
+            .select_for_workspace("edda", "/home/user/cynamon/crates/cynamon")
+            .expect("matched workspace");
+        assert_eq!(picked.id, "edda");
+        assert!(hub.compact_instructions().contains("## service: edda"));
+
+        // Auth hook blocks write ops while allowing read ops.
+        let r_read = hub.call_with_auth("edda", &Request::new("list", json!({})), |_, _, spec| {
+            if spec.is_some_and(|s| s.requires_write) {
+                Err("write denied by harness".to_owned())
+            } else {
+                Ok(())
+            }
+        });
+        assert!(r_read.ok);
+
+        let r_write = hub.call_with_auth("edda", &Request::new("send", json!({})), |_, _, spec| {
+            if spec.is_some_and(|s| s.requires_write) {
+                Err("write denied by harness".to_owned())
+            } else {
+                Ok(())
+            }
+        });
+        assert!(!r_write.ok);
+        assert_eq!(r_write.error.unwrap().code, ErrorCode::Denied);
+
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(all(unix, feature = "mcp-bridge"))]
+    #[test]
+    fn mcp_bridge_exposes_single_meta_tool_and_routes_calls() {
+        let dir = std::env::temp_dir().join(format!("skald-mcp-{}", std::process::id()));
+        let sock = dir.join(format!("edda-{}.sock", std::process::id()));
+
+        let manifest = Manifest::new(
+            "edda",
+            "0.1.0",
+            vec![OpSpec {
+                op: "list".to_owned(),
+                usage: "list".to_owned(),
+                summary: "List panes".to_owned(),
+                requires_write: false,
+                params_schema: None,
+            }],
+        );
+        let m_clone = manifest.clone();
+        let server = Server::bind(ServerConfig::new(&sock), move |req| match req.op.as_str() {
+            "describe" => Response::ok(json!({ "manifest": m_clone })),
+            "list" => Response::ok(json!({ "panes": [42] })),
+            _ => Response::err(ErrorCode::NotFound, "unknown"),
+        })
+        .expect("bind");
+
+        let mut hub = Hub::new();
+        assert_eq!(hub.refresh_in(&dir), 1);
+
+        let init_raw = mcp_bridge::handle_mcp_line(
+            &mut hub,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#,
+            |_, _, _| Ok(()),
+        )
+        .unwrap();
+        let init: serde_json::Value = serde_json::from_str(&init_raw).unwrap();
+        assert!(
+            init["result"]["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("## service: edda")
+        );
+
+        let tools_raw = mcp_bridge::handle_mcp_line(
+            &mut hub,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            |_, _, _| Ok(()),
+        )
+        .unwrap();
+        let tools: serde_json::Value = serde_json::from_str(&tools_raw).unwrap();
+        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(tools["result"]["tools"][0]["name"], "skald_call");
+
+        let call_raw = mcp_bridge::handle_mcp_line(
+            &mut hub,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"skald_call","arguments":{"service":"edda","op":"list","params":{}}}}"#,
+            |_, _, _| Ok(()),
+        )
+        .unwrap();
+        let call: serde_json::Value = serde_json::from_str(&call_raw).unwrap();
+        assert_eq!(call["result"]["isError"], false);
+        assert!(
+            call["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("42")
+        );
 
         drop(server);
         let _ = std::fs::remove_dir_all(&dir);

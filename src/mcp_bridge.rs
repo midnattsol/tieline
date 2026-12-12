@@ -1,0 +1,159 @@
+//! Optional zero-dependency MCP JSON-RPC 2.0 compatibility bridge (`feature = "mcp-bridge"`).
+//!
+//! Projects a `skald::Hub` (any number of local `skald` services) as a **single** ultra-compact
+//! MCP meta-tool (`skald_call`) with combined `Hub::compact_instructions()` in `initialize` —
+//! giving ACP / MCP-only agents full access to local `skald` tools with ~80 tokens of schema
+//! overhead instead of multi-KB per-tool schemas.
+
+use std::io::{self, BufRead, Write};
+
+use serde_json::{Value, json};
+
+use crate::hub::{Hub, HubService};
+use crate::protocol::{OpSpec, Request};
+
+/// Processes a single NDJSON MCP JSON-RPC 2.0 request line against `hub` and an optional
+/// harness authorization hook. Returns `None` for notifications (no reply expected).
+pub fn handle_mcp_line<F>(hub: &mut Hub, line: &str, mut authorize: F) -> Option<String>
+where
+    F: FnMut(&HubService, &Request, Option<&OpSpec>) -> Result<(), String>,
+{
+    let req: Value = match serde_json::from_str(line.trim()) {
+        Ok(v) => v,
+        Err(e) => {
+            return Some(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32700, "message": format!("parse error: {e}") }
+                })
+                .to_string(),
+            );
+        }
+    };
+
+    let id = req.get("id").cloned();
+    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+    // JSON-RPC notifications omit `id` and must not receive a response.
+    let id = id?;
+
+    let resp = match method {
+        "initialize" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "serverInfo": {
+                    "name": "skald-hub",
+                    "version": env!("CARGO_PKG_VERSION"),
+                },
+                "capabilities": { "tools": {} },
+                "instructions": hub.compact_instructions(),
+            }
+        }),
+        "tools/list" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "tools": [
+                    {
+                        "name": "skald_call",
+                        "description": "Invoke a local skald/1 service op (see server instructions for available services and compact op signatures).",
+                        "inputSchema": {
+                            "type": "object",
+                            "required": ["service", "op"],
+                            "properties": {
+                                "service": { "type": "string", "description": "Target skald service id (e.g. 'edda')." },
+                                "op": { "type": "string", "description": "Operation name (e.g. 'list', 'read', 'wait', 'send')." },
+                                "params": { "type": "object", "description": "Operation parameters." },
+                                "cursor": { "type": "integer", "description": "Optional incremental delta cursor." },
+                                "max_bytes": { "type": "integer", "description": "Optional response byte budget." }
+                            }
+                        }
+                    }
+                ]
+            }
+        }),
+        "tools/call" => {
+            let params = req.get("params").cloned().unwrap_or(Value::Null);
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            if name != "skald_call" {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32602, "message": format!("unknown tool: {name}") }
+                })
+            } else {
+                let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                let Some(service) = args.get("service").and_then(Value::as_str) else {
+                    return Some(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32602, "message": "missing string 'service'" }
+                        })
+                        .to_string(),
+                    );
+                };
+                let Some(op) = args.get("op").and_then(Value::as_str) else {
+                    return Some(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32602, "message": "missing string 'op'" }
+                        })
+                        .to_string(),
+                    );
+                };
+                let op_params = args.get("params").cloned().unwrap_or_else(|| json!({}));
+                let mut skald_req = Request::new(op, op_params);
+                if let Some(c) = args.get("cursor").and_then(Value::as_u64) {
+                    skald_req = skald_req.with_cursor(c);
+                }
+                if let Some(mb) = args.get("max_bytes").and_then(Value::as_u64) {
+                    skald_req = skald_req.with_max_bytes(mb as usize);
+                }
+
+                let skald_resp = hub.call_with_auth(service, &skald_req, &mut authorize);
+                let text = serde_json::to_string(&skald_resp).unwrap_or_default();
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{ "type": "text", "text": text }],
+                        "isError": !skald_resp.ok,
+                    }
+                })
+            }
+        }
+        other => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32601, "message": format!("method not found: {other}") }
+        }),
+    };
+
+    Some(resp.to_string())
+}
+
+/// Runs a blocking stdio MCP JSON-RPC 2.0 server backed by `hub`.
+pub fn run_mcp_stdio<F>(hub: &mut Hub, mut authorize: F) -> io::Result<()>
+where
+    F: FnMut(&HubService, &Request, Option<&OpSpec>) -> Result<(), String>,
+{
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    for line in stdin.lock().lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Some(reply) = handle_mcp_line(hub, &line, &mut authorize) {
+            out.write_all(reply.as_bytes())?;
+            out.write_all(b"\n")?;
+            out.flush()?;
+        }
+    }
+    Ok(())
+}
