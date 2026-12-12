@@ -436,6 +436,30 @@ mod tests {
         let mut hub = Hub::new();
         assert_eq!(hub.refresh_in(&dir), 1);
 
+        let ping_raw = mcp_bridge::handle_mcp_line(
+            &mut hub,
+            r#"{"jsonrpc":"2.0","id":0,"method":"ping"}"#,
+            |_, _, _| Ok(()),
+        )
+        .unwrap();
+        let ping: serde_json::Value = serde_json::from_str(&ping_raw).unwrap();
+        assert_eq!(ping["result"], json!({}));
+
+        let hub_list_raw = mcp_bridge::handle_mcp_line(
+            &mut hub,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"skald_call","arguments":{"service":"hub","op":"list"}}}"#,
+            |_, _, _| Ok(()),
+        )
+        .unwrap();
+        let hub_list: serde_json::Value = serde_json::from_str(&hub_list_raw).unwrap();
+        assert_eq!(hub_list["result"]["isError"], false);
+        assert!(
+            hub_list["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("edda")
+        );
+
         let init_raw = mcp_bridge::handle_mcp_line(
             &mut hub,
             r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#,

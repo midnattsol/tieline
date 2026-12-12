@@ -39,6 +39,11 @@ where
     let id = id?;
 
     let resp = match method {
+        "ping" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {}
+        }),
         "initialize" => json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -106,6 +111,46 @@ where
                         .to_string(),
                     );
                 };
+                if service == "hub" && matches!(op, "list" | "refresh") {
+                    if op == "refresh" {
+                        hub.refresh();
+                    }
+                    let list: Vec<Value> = hub
+                        .services()
+                        .iter()
+                        .map(|s| {
+                            json!({
+                                "id": s.id,
+                                "tool": s.endpoint.tool,
+                                "pid": s.endpoint.pid,
+                                "workspace": s.manifest.workspace,
+                            })
+                        })
+                        .collect();
+                    let text = serde_json::to_string(&json!({
+                        "ok": true,
+                        "services": list,
+                        "instructions": hub.compact_instructions(),
+                    }))
+                    .unwrap_or_default();
+                    return Some(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{ "type": "text", "text": text }],
+                                "isError": false,
+                            }
+                        })
+                        .to_string(),
+                    );
+                }
+
+                // Auto-refresh once if a newly started local tool isn't in the cached table yet.
+                if hub.find(service).is_none() {
+                    hub.refresh();
+                }
+
                 let op_params = args.get("params").cloned().unwrap_or_else(|| json!({}));
                 let mut skald_req = Request::new(op, op_params);
                 if let Some(c) = args.get("cursor").and_then(Value::as_u64) {
