@@ -92,7 +92,11 @@ where
 {
     let req: Value = match serde_json::from_str(line.trim()) {
         Ok(v) => v,
-        Err(e) => return Some(jsonrpc_err(&Value::Null, -32700, format!("parse error: {e}")).to_string()),
+        Err(e) => {
+            return Some(
+                jsonrpc_err(&Value::Null, -32700, format!("parse error: {e}")).to_string(),
+            );
+        }
     };
 
     let id = req.get("id")?.clone();
@@ -306,7 +310,11 @@ fn write_json_line<W: io::Write>(out: &Arc<Mutex<W>>, frame: &str) -> io::Result
 fn format_progress_notification(progress_token: &Value, ev: &Event) -> Option<Value> {
     match ev.event.as_str() {
         "heartbeat" => {
-            let phase = ev.data.get("phase").and_then(Value::as_str).unwrap_or("wait");
+            let phase = ev
+                .data
+                .get("phase")
+                .and_then(Value::as_str)
+                .unwrap_or("wait");
             let elapsed_ms = ev
                 .data
                 .get("elapsed_ms")
@@ -323,7 +331,11 @@ fn format_progress_notification(progress_token: &Value, ev: &Event) -> Option<Va
             }))
         }
         "progress" => {
-            let phase = ev.data.get("phase").and_then(Value::as_str).unwrap_or("work");
+            let phase = ev
+                .data
+                .get("phase")
+                .and_then(Value::as_str)
+                .unwrap_or("work");
             let message = ev.data.get("message").and_then(Value::as_str).unwrap_or("");
             let current = ev.data.get("current").and_then(Value::as_u64).unwrap_or(0);
             let total = ev.data.get("total").and_then(Value::as_u64).unwrap_or(0);
@@ -496,7 +508,10 @@ where
         _ => return jsonrpc_err(id, -32602, format!("unknown tool: {name}")),
     };
 
-    let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+    let args = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
     let Some(service) = args.get("service").and_then(Value::as_str) else {
         return jsonrpc_err(id, -32602, "missing string 'service'".to_owned());
     };
@@ -506,7 +521,12 @@ where
 
     let tieline_req_id = NEXT_MCP_TIELINE_REQ_ID.fetch_add(1, Ordering::Relaxed);
     if cancel_slot.is_some_and(|s| s.cancelled.load(Ordering::SeqCst)) {
-        return tool_err_json(id, tieline_req_id, ErrorCode::Cancelled, "cancelled by client");
+        return tool_err_json(
+            id,
+            tieline_req_id,
+            ErrorCode::Cancelled,
+            "cancelled by client",
+        );
     }
     if let Some(early) = preflight_tool_call(hub, id, kind, service, op, tieline_req_id) {
         return early;
@@ -535,7 +555,12 @@ where
                 Some((sock, tieline_req_id));
         }
         if slot.cancelled.load(Ordering::SeqCst) {
-            return tool_err_json(id, tieline_req_id, ErrorCode::Cancelled, "cancelled by client");
+            return tool_err_json(
+                id,
+                tieline_req_id,
+                ErrorCode::Cancelled,
+                "cancelled by client",
+            );
         }
     }
 
@@ -567,7 +592,9 @@ fn preflight_tool_call(
                 id,
                 tieline_req_id,
                 ErrorCode::Denied,
-                format!("operation 'hub.{op}' denied in tieline_read: only 'list' and 'refresh' are allowed"),
+                format!(
+                    "operation 'hub.{op}' denied in tieline_read: only 'list' and 'refresh' are allowed"
+                ),
             ),
         });
     }
@@ -588,7 +615,9 @@ fn preflight_tool_call(
             id,
             tieline_req_id,
             ErrorCode::Denied,
-            format!("operation '{service}.{op}' denied in tieline_read: only read-only ops are allowed"),
+            format!(
+                "operation '{service}.{op}' denied in tieline_read: only read-only ops are allowed"
+            ),
         ));
     }
     None

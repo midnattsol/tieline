@@ -1,14 +1,12 @@
 //! Integration tests for `tieline` (`protocol`, `transport`, `hub`, and `mcp-bridge`).
 
 use serde_json::json;
-use tieline::{
-    CapabilityScope, ErrorCode, Grant, GrantTable, Manifest, OpEffect, OpSpec, slice_delta_lines,
-};
+use tieline::{CapabilityScope, Grant, GrantTable, Manifest, OpEffect, OpSpec, slice_delta_lines};
 
 #[cfg(unix)]
 use tieline::{
-    Client, Event, EventSender, Hub, Request, Response, Server, ServerConfig, StreamFrame,
-    discover_services_in,
+    Client, ErrorCode, Event, EventSender, Hub, Request, Response, Server, ServerConfig,
+    StreamFrame, discover_services_in,
 };
 
 #[test]
@@ -460,7 +458,11 @@ fn mcp_bridge_handles_ping_hub_list_and_tieline_read_write() {
             .contains("## service: edda")
     );
 
-    let tools = call_mcp(&hub, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#, cfg);
+    let tools = call_mcp(
+        &hub,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        cfg,
+    );
     let tool_arr = tools["result"]["tools"].as_array().unwrap();
     assert_eq!(tool_arr.len(), 2);
     assert_eq!(tool_arr[0]["name"], "tieline_read");

@@ -185,7 +185,11 @@ fn hub_no_blind_retry_on_write_or_destructive_after_send_but_retries_read_and_id
 fn hub_before_send_failure_reconnects_and_executes_write_once() {
     let dir = TestDir::new("tieline-beforesend");
     let sock = dir.path().join(format!("svc-{}.sock", std::process::id()));
-    let manifest = Manifest::new("svc", "0.1.0", vec![make_op("rw_op", OpEffect::Write, false)]);
+    let manifest = Manifest::new(
+        "svc",
+        "0.1.0",
+        vec![make_op("rw_op", OpEffect::Write, false)],
+    );
     let listener = UnixListener::bind(&sock).expect("bind");
     let rw_count = Arc::new(AtomicUsize::new(0));
     let rw_count_bg = Arc::clone(&rw_count);
@@ -243,7 +247,10 @@ fn hub_before_send_failure_reconnects_and_executes_write_once() {
     thread::sleep(Duration::from_millis(15));
 
     let resp = hub.call("svc", &Request::new("rw_op", json!({})));
-    assert!(resp.ok, "BeforeSend failure must reconnect and execute once");
+    assert!(
+        resp.ok,
+        "BeforeSend failure must reconnect and execute once"
+    );
     assert_eq!(rw_count.load(Ordering::Acquire), 1);
 
     let _ = handle.join();

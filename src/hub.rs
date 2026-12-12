@@ -157,10 +157,7 @@ impl Hub {
     /// Finds a service by its exact routing `id` (e.g. `"edda"` or `"edda@1234"`), or by tool name
     /// when unambiguous.
     pub fn find(&self, service: &str) -> Option<HubService> {
-        let services = self
-            .services
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
+        let services = self.services.read().unwrap_or_else(PoisonError::into_inner);
         services
             .iter()
             .find(|s| s.id == service)
@@ -172,10 +169,7 @@ impl Hub {
     /// path ancestry first, then falling back to the first instance of `tool`).
     pub fn select_for_workspace(&self, tool: &str, workspace: &str) -> Option<HubService> {
         let target = Path::new(workspace);
-        let services = self
-            .services
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
+        let services = self.services.read().unwrap_or_else(PoisonError::into_inner);
         services
             .iter()
             .filter(|s| s.endpoint.tool == tool)
@@ -202,15 +196,14 @@ impl Hub {
                 format!("tieline service '{service}' not found"),
             )));
         };
-        Client::new(path).with_timeout(self.timeout).connect_session()
+        Client::new(path)
+            .with_timeout(self.timeout)
+            .connect_session()
     }
 
     /// Generates combined compact LLM instructions for all discovered services (~70 tokens each).
     pub fn compact_instructions(&self) -> String {
-        let services = self
-            .services
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
+        let services = self.services.read().unwrap_or_else(PoisonError::into_inner);
         if services.is_empty() {
             return "No local tieline services discovered yet. Call service=\"hub\", op=\"refresh\" to re-scan once a tool starts.\n".to_owned();
         }

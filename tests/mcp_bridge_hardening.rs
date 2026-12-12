@@ -56,7 +56,9 @@ fn make_op(op: &str, effect: OpEffect, idempotent: bool) -> OpSpec {
 
 fn setup_split_bridge_harness() -> (TestDir, Server, Hub, Arc<Mutex<Vec<String>>>) {
     let dir = TestDir::new("tieline-split");
-    let sock = dir.path().join(format!("cynamon-{}.sock", std::process::id()));
+    let sock = dir
+        .path()
+        .join(format!("cynamon-{}.sock", std::process::id()));
     let legacy_rw: OpSpec = serde_json::from_value(json!({
         "op": "legacy_rw",
         "usage": "legacy_rw",
@@ -155,7 +157,10 @@ fn mcp_bridge_tieline_read_fail_closed_vs_tieline_write_and_tools_list() {
         (14, "cynamon", "search"),
     ] {
         let resp = mcp_tool_call(&hub, id, "tieline_read", svc, op);
-        assert_eq!(resp["result"]["isError"], false, "expected ok for {svc}.{op}");
+        assert_eq!(
+            resp["result"]["isError"], false,
+            "expected ok for {svc}.{op}"
+        );
     }
 
     let before_denied = server_calls.lock().unwrap().len();
@@ -168,7 +173,10 @@ fn mcp_bridge_tieline_read_fail_closed_vs_tieline_write_and_tools_list() {
         (25, "cynamon", "totally_unknown"),
     ] {
         let resp = mcp_tool_call(&hub, id, "tieline_read", svc, op);
-        assert_eq!(resp["result"]["isError"], true, "expected deny for {svc}.{op}");
+        assert_eq!(
+            resp["result"]["isError"], true,
+            "expected deny for {svc}.{op}"
+        );
         let payload: Value =
             serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(payload["error"]["code"], "denied");
@@ -192,7 +200,10 @@ fn mcp_bridge_tieline_read_fail_closed_vs_tieline_write_and_tools_list() {
         (34, "legacy_rw"),
     ] {
         let resp = mcp_tool_call(&hub, id, "tieline_write", "cynamon", op);
-        assert_eq!(resp["result"]["isError"], false, "expected write ok for {op}");
+        assert_eq!(
+            resp["result"]["isError"], false,
+            "expected write ok for {op}"
+        );
     }
 
     drop(server);
@@ -239,7 +250,9 @@ fn read_next_json_line(reader: &mut BufReader<impl io::Read>) -> Value {
 #[test]
 fn run_mcp_stdio_forwards_progress_notifications() {
     let dir = TestDir::new("tieline-stdio-prog");
-    let sock = dir.path().join(format!("cynamon-{}.sock", std::process::id()));
+    let sock = dir
+        .path()
+        .join(format!("cynamon-{}.sock", std::process::id()));
     let manifest = Manifest::new(
         "cynamon",
         "0.1.0",
@@ -312,7 +325,9 @@ fn run_mcp_stdio_forwards_progress_notifications() {
 #[test]
 fn run_mcp_stdio_notifications_cancelled_aborts_blocking_wait() {
     let dir = TestDir::new("tieline-stdio-cancel");
-    let sock = dir.path().join(format!("cynamon-{}.sock", std::process::id()));
+    let sock = dir
+        .path()
+        .join(format!("cynamon-{}.sock", std::process::id()));
     let manifest = Manifest::new(
         "cynamon",
         "0.1.0",
@@ -333,7 +348,10 @@ fn run_mcp_stdio_notifications_cancelled_aborts_blocking_wait() {
             for _ in 0..1_000 {
                 if events.is_cancelled() {
                     cancel_bg.store(true, Ordering::Release);
-                    return Response::err(ErrorCode::Cancelled, "aborted by notifications/cancelled");
+                    return Response::err(
+                        ErrorCode::Cancelled,
+                        "aborted by notifications/cancelled",
+                    );
                 }
                 thread::sleep(Duration::from_millis(10));
             }
@@ -387,7 +405,10 @@ fn run_mcp_stdio_notifications_cancelled_aborts_blocking_wait() {
         wait_start.elapsed() < Duration::from_secs(2),
         "cancellation took too long instead of aborting immediately"
     );
-    assert!(saw_cancel.load(Ordering::Acquire), "CancelToken was not triggered");
+    assert!(
+        saw_cancel.load(Ordering::Acquire),
+        "CancelToken was not triggered"
+    );
     assert_eq!(resp["id"], 77);
     assert_eq!(resp["result"]["isError"], true);
     let payload: Value =
@@ -408,8 +429,9 @@ fn spawn_cancel_race_server(sock: &Path) -> Server {
             make_op("review.wait", OpEffect::ReadOnly, true),
         ],
     );
-    Server::bind_streaming(ServerConfig::new(sock), move |req, _peer, events| {
-        match req.op.as_str() {
+    Server::bind_streaming(
+        ServerConfig::new(sock),
+        move |req, _peer, events| match req.op.as_str() {
             "describe" => Response::ok(json!({ "manifest": manifest })),
             "short_wait" => {
                 thread::sleep(Duration::from_millis(150));
@@ -428,8 +450,8 @@ fn spawn_cancel_race_server(sock: &Path) -> Server {
                 Response::ok(json!({ "timed_out": true }))
             }
             _ => Response::err(ErrorCode::NotFound, "unknown"),
-        }
-    })
+        },
+    )
     .expect("bind")
 }
 
@@ -444,7 +466,9 @@ fn assert_cancelled_tool_response(resp: &Value, expected_id: u64, context: &str)
 #[test]
 fn run_mcp_stdio_immediate_and_queued_notifications_cancelled_do_not_race() {
     let dir = TestDir::new("tieline-stdio-cancel-race");
-    let sock = dir.path().join(format!("cynamon-{}.sock", std::process::id()));
+    let sock = dir
+        .path()
+        .join(format!("cynamon-{}.sock", std::process::id()));
     let server = spawn_cancel_race_server(&sock);
 
     let mut child = spawn_mcp_stdio_child(dir.path());
@@ -460,21 +484,34 @@ fn run_mcp_stdio_immediate_and_queued_notifications_cancelled_do_not_race() {
             }
         })
     };
-    let cancel_note = |id: u64| {
-        json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": id } })
-    };
+    let cancel_note = |id: u64| json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": id } });
 
     // 1. Immediate cancellation: tools/call + notifications/cancelled back-to-back without sleeping.
     let start_imm = Instant::now();
-    writeln!(child_in, "{}\n{}", wait_call(101, "review.wait"), cancel_note(101)).unwrap();
+    writeln!(
+        child_in,
+        "{}\n{}",
+        wait_call(101, "review.wait"),
+        cancel_note(101)
+    )
+    .unwrap();
     child_in.flush().unwrap();
     let imm_resp = read_next_json_line(&mut child_out);
-    assert!(start_imm.elapsed() < Duration::from_millis(1_500), "immediate cancel raced");
+    assert!(
+        start_imm.elapsed() < Duration::from_millis(1_500),
+        "immediate cancel raced"
+    );
     assert_cancelled_tool_response(&imm_resp, 101, "immediate cancel");
 
     // 2. Queued cancellation: id=2 queued behind id=1, cancelled before worker dequeues id=2.
     let start_q = Instant::now();
-    writeln!(child_in, "{}\n{}", wait_call(1, "short_wait"), wait_call(2, "review.wait")).unwrap();
+    writeln!(
+        child_in,
+        "{}\n{}",
+        wait_call(1, "short_wait"),
+        wait_call(2, "review.wait")
+    )
+    .unwrap();
     child_in.flush().unwrap();
     thread::sleep(Duration::from_millis(30));
     writeln!(child_in, "{}", cancel_note(2)).unwrap();
@@ -482,7 +519,10 @@ fn run_mcp_stdio_immediate_and_queued_notifications_cancelled_do_not_race() {
 
     assert_eq!(read_next_json_line(&mut child_out)["id"], 1);
     let r2 = read_next_json_line(&mut child_out);
-    assert!(start_q.elapsed() < Duration::from_millis(1_500), "queued cancel dropped");
+    assert!(
+        start_q.elapsed() < Duration::from_millis(1_500),
+        "queued cancel dropped"
+    );
     assert_cancelled_tool_response(&r2, 2, "queued cancel");
 
     drop(child_in);

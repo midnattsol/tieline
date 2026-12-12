@@ -140,9 +140,7 @@ impl Session {
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(TransportError::Io(io::Error::from(
-                    io::ErrorKind::TimedOut,
-                )));
+                return Err(TransportError::Io(io::Error::from(io::ErrorKind::TimedOut)));
             }
             self.apply_read_timeout(Some(remaining.min(self.io_timeout)));
 
@@ -167,12 +165,13 @@ impl Session {
                     )));
                 }
                 Err(TransportError::Io(e))
-                    if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) =>
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) =>
                 {
                     if Instant::now() >= deadline {
-                        return Err(TransportError::Io(io::Error::from(
-                            io::ErrorKind::TimedOut,
-                        )));
+                        return Err(TransportError::Io(io::Error::from(io::ErrorKind::TimedOut)));
                     }
                 }
                 Err(e) => return Err(e),
