@@ -1,0 +1,144 @@
+//! # skald
+//!
+//! A fast, zero-bloat, capability-scoped local NDJSON protocol for tools and AI agent harnesses.
+//!
+//! Designed as a lightweight alternative to MCP for local tools (terminals, editors, harnesses,
+//! daemons):
+//! - **Compact manifests** (~60 tokens vs multi-KB JSON Schemas).
+//! - **Delta cursors & byte budgets** (`cursor` + `max_bytes`) so agents never re-read stale output.
+//! - **Per-resource capability grants** (`ReadOnly` / `ReadWrite` with optional TTL expiration).
+//! - **Hardened Unix-socket transport** (`0700` dir, `0600` socket, bounded line reads, bounded concurrency).
+
+pub mod protocol;
+pub mod transport;
+
+pub use protocol::{
+    CapabilityScope, DeltaSlice, ErrorCode, ErrorInfo, Grant, GrantTable, Manifest, OpSpec,
+    Request, Response, slice_delta_lines, unix_now_secs,
+};
+pub use transport::{
+    Client, DEFAULT_MAX_CONCURRENT_CLIENTS, DEFAULT_MAX_LINE_BYTES, Server, ServerConfig,
+    TransportError, read_bounded_line, resolve_socket_path, write_frame,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn grant_table_enforces_scope_and_ttl_expiration() {
+        let mut table = GrantTable::default();
+        assert!(!table.allows_read("pane:1"));
+        assert!(!table.allows_write("pane:1"));
+
+        table.set(
+            "pane:1",
+            Grant {
+                scope: CapabilityScope::ReadOnly,
+                expires_at_unix: Some(1_000),
+            },
+        );
+        assert_eq!(table.scope_for_at("pane:1", 999), CapabilityScope::ReadOnly);
+        assert_eq!(table.scope_for_at("pane:1", 1_000), CapabilityScope::None);
+
+        table.set("pane:2", Grant::permanent(CapabilityScope::ReadWrite));
+        assert!(table.allows_read("pane:2"));
+        assert!(table.allows_write("pane:2"));
+        assert!(table.revoke("pane:2"));
+        assert!(!table.allows_read("pane:2"));
+    }
+
+    #[test]
+    fn delta_slice_tracks_cursor_and_respects_utf8_byte_budget() {
+        let lines: Vec<String> = vec![
+            "line 0".to_owned(),
+            "line 1".to_owned(),
+            "error: café 💥".to_owned(),
+        ];
+        let d1 = slice_delta_lines(&lines, 10, None, 1024);
+        assert_eq!(d1.next_cursor, 13);
+        assert!(!d1.truncated);
+        assert_eq!(d1.text, "line 0\nline 1\nerror: café 💥");
+
+        // Reading again from next_cursor returns empty delta.
+        let d2 = slice_delta_lines(&lines, 10, Some(13), 1024);
+        assert_eq!(d2.text, "");
+        assert_eq!(d2.next_cursor, 13);
+
+        // Tight byte budget keeps the tail on a valid UTF-8 boundary.
+        let d3 = slice_delta_lines(&lines, 10, Some(10), 10);
+        assert!(d3.truncated);
+        assert!(d3.text.len() <= 10);
+        assert!(d3.text.ends_with("💥"));
+    }
+
+    #[test]
+    fn manifest_compact_text_is_concise() {
+        let m = Manifest::new(
+            "edda",
+            "0.1.0",
+            vec![
+                OpSpec {
+                    op: "list".to_owned(),
+                    usage: "list".to_owned(),
+                    summary: "List tabs and panes".to_owned(),
+                    requires_write: false,
+                },
+                OpSpec {
+                    op: "send".to_owned(),
+                    usage: "send <pane> <text>".to_owned(),
+                    summary: "Write text to a shared pane".to_owned(),
+                    requires_write: true,
+                },
+            ],
+        );
+        let text = m.to_compact_text();
+        assert!(text.contains("edda 0.1.0 (skald/1)"));
+        assert!(text.contains("[ro] list:"));
+        assert!(text.contains("[rw] send <pane> <text>:"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_server_client_roundtrip_and_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("skald-test-{}", std::process::id()));
+        let sock = dir.join("test.sock");
+        let latest = dir.join("latest.sock");
+
+        let server = Server::bind(
+            ServerConfig::new(&sock).with_latest_symlink(&latest),
+            |req| match req.op.as_str() {
+                "ping" => Response::ok(json!({ "pong": true })),
+                "delta" => Response::ok_delta(json!({ "text": "hello" }), 42, false),
+                _ => Response::err(ErrorCode::NotFound, "unknown op"),
+            },
+        )
+        .expect("bind server");
+
+        let mode = std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let client = Client::new(&latest);
+        let r1 = client.call(&Request::new("ping", json!({}))).unwrap();
+        assert!(r1.ok);
+        assert_eq!(r1.data, Some(json!({ "pong": true })));
+
+        let r2 = client
+            .call(&Request::new("delta", json!({})).with_cursor(10).with_max_bytes(512))
+            .unwrap();
+        assert!(r2.ok);
+        assert_eq!(r2.cursor, Some(42));
+        assert_eq!(r2.truncated, Some(false));
+
+        let r3 = client.call(&Request::new("nope", json!({}))).unwrap();
+        assert!(!r3.ok);
+        assert_eq!(r3.error.unwrap().code, ErrorCode::NotFound);
+
+        drop(server);
+        assert!(!sock.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

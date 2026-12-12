@@ -1,0 +1,340 @@
+//! Secure local Unix-socket NDJSON transport for `skald` servers and clients.
+//!
+//! Enforces `0700` socket directories, `0600` socket permissions (fail-closed), bounded frame
+//! reads (preventing unbounded memory DoS), and bounded worker concurrency.
+
+use std::fmt;
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread;
+use std::time::Duration;
+
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener, UnixStream};
+
+use crate::protocol::{ErrorCode, Request, Response};
+
+/// Default maximum NDJSON line size (256 KiB).
+pub const DEFAULT_MAX_LINE_BYTES: usize = 256 * 1024;
+/// Default maximum concurrent client connections.
+pub const DEFAULT_MAX_CONCURRENT_CLIENTS: usize = 16;
+
+#[derive(Debug)]
+pub enum TransportError {
+    Io(io::Error),
+    Serde(serde_json::Error),
+    FrameTooLarge(usize),
+    UnsupportedPlatform,
+}
+
+impl fmt::Display for TransportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "io error: {e}"),
+            Self::Serde(e) => write!(f, "json error: {e}"),
+            Self::FrameTooLarge(limit) => write!(f, "frame exceeds {limit} byte limit"),
+            Self::UnsupportedPlatform => write!(f, "unix sockets are unsupported on this platform"),
+        }
+    }
+}
+
+impl std::error::Error for TransportError {}
+
+impl From<io::Error> for TransportError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+impl From<serde_json::Error> for TransportError {
+    fn from(e: serde_json::Error) -> Self {
+        Self::Serde(e)
+    }
+}
+
+/// Reads a single `\n`-terminated UTF-8 line from `reader` without ever buffering more than
+/// `max_bytes` bytes (protects against OOM from malicious/buggy peers).
+pub fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>, TransportError> {
+    let mut buf = Vec::new();
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(nl) = available.iter().position(|&b| b == b'\n') {
+            if buf.len() + nl > max_bytes {
+                return Err(TransportError::FrameTooLarge(max_bytes));
+            }
+            buf.extend_from_slice(&available[..nl]);
+            reader.consume(nl + 1);
+            break;
+        }
+        if buf.len() + available.len() > max_bytes {
+            return Err(TransportError::FrameTooLarge(max_bytes));
+        }
+        buf.extend_from_slice(available);
+        let len = available.len();
+        reader.consume(len);
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+}
+
+/// Writes a serialized NDJSON response/request frame followed by `\n` and flushes.
+pub fn write_frame<W: Write, T: serde::Serialize>(
+    writer: &mut W,
+    value: &T,
+) -> Result<(), TransportError> {
+    let json = serde_json::to_string(value)?;
+    writer.write_all(json.as_bytes())?;
+    writer.write_all(b"\n")?;
+    writer.flush()?;
+    Ok(())
+}
+
+/// Resolves a socket path from an environment variable or fallback path.
+pub fn resolve_socket_path(env_var: &str, fallback: Option<PathBuf>) -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os(env_var).filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(p));
+    }
+    fallback
+}
+
+/// Synchronous, zero-runtime `skald` client over a local Unix socket.
+pub struct Client {
+    socket_path: PathBuf,
+    timeout: Duration,
+    max_line_bytes: usize,
+}
+
+impl Client {
+    pub fn new(socket_path: impl Into<PathBuf>) -> Self {
+        Self {
+            socket_path: socket_path.into(),
+            timeout: Duration::from_secs(30),
+            max_line_bytes: DEFAULT_MAX_LINE_BYTES,
+        }
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    #[cfg(unix)]
+    pub fn call(&self, req: &Request) -> Result<Response, TransportError> {
+        let mut stream = UnixStream::connect(&self.socket_path)?;
+        let _ = stream.set_read_timeout(Some(self.timeout));
+        let _ = stream.set_write_timeout(Some(self.timeout));
+        write_frame(&mut stream, req)?;
+
+        let mut reader = BufReader::new(stream);
+        let Some(line) = read_bounded_line(&mut reader, self.max_line_bytes)? else {
+            return Err(TransportError::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "server closed connection without response",
+            )));
+        };
+        Ok(serde_json::from_str(&line)?)
+    }
+
+    #[cfg(not(unix))]
+    pub fn call(&self, _req: &Request) -> Result<Response, TransportError> {
+        Err(TransportError::UnsupportedPlatform)
+    }
+}
+
+/// Configuration for binding a `skald` local server.
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    pub socket_path: PathBuf,
+    pub latest_symlink: Option<PathBuf>,
+    pub max_concurrent_clients: usize,
+    pub max_line_bytes: usize,
+    pub io_timeout: Duration,
+}
+
+impl ServerConfig {
+    pub fn new(socket_path: impl Into<PathBuf>) -> Self {
+        Self {
+            socket_path: socket_path.into(),
+            latest_symlink: None,
+            max_concurrent_clients: DEFAULT_MAX_CONCURRENT_CLIENTS,
+            max_line_bytes: DEFAULT_MAX_LINE_BYTES,
+            io_timeout: Duration::from_secs(35),
+        }
+    }
+
+    pub fn with_latest_symlink(mut self, path: impl Into<PathBuf>) -> Self {
+        self.latest_symlink = Some(path.into());
+        self
+    }
+}
+
+/// Running local `skald` NDJSON server. Cleans up its socket file cleanly on `Drop`.
+pub struct Server {
+    socket_path: PathBuf,
+    latest_symlink: Option<PathBuf>,
+    shutdown: Arc<AtomicBool>,
+}
+
+impl Server {
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    #[cfg(unix)]
+    pub fn bind<F>(config: ServerConfig, handler: F) -> Result<Self, TransportError>
+    where
+        F: Fn(Request) -> Response + Send + Sync + 'static,
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        if let Some(parent) = config.socket_path.parent() {
+            std::fs::create_dir_all(parent)?;
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let _ = std::fs::remove_file(&config.socket_path);
+
+        let listener = UnixListener::bind(&config.socket_path)?;
+        if let Err(e) =
+            std::fs::set_permissions(&config.socket_path, std::fs::Permissions::from_mode(0o600))
+        {
+            let _ = std::fs::remove_file(&config.socket_path);
+            return Err(TransportError::Io(e));
+        }
+
+        if let Some(ref sym) = config.latest_symlink {
+            let tmp = sym.with_extension(format!("tmp.{}", std::process::id()));
+            let _ = std::fs::remove_file(&tmp);
+            if std::os::unix::fs::symlink(&config.socket_path, &tmp).is_ok() {
+                let _ = std::fs::rename(&tmp, sym);
+            }
+        }
+
+        let _ = listener.set_nonblocking(true);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_bg = Arc::clone(&shutdown);
+        let active_clients = Arc::new(AtomicUsize::new(0));
+        let handler = Arc::new(handler);
+        let max_clients = config.max_concurrent_clients.max(1);
+        let max_line = config.max_line_bytes.max(1024);
+        let io_timeout = config.io_timeout;
+
+        thread::Builder::new()
+            .name("skald-accept".to_owned())
+            .spawn(move || {
+                while !shutdown_bg.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let prev = active_clients.fetch_add(1, Ordering::AcqRel);
+                            if prev >= max_clients {
+                                active_clients.fetch_sub(1, Ordering::AcqRel);
+                                let _ = write_frame(
+                                    &mut stream,
+                                    &Response::err(ErrorCode::Busy, "too many concurrent clients"),
+                                );
+                                continue;
+                            }
+                            let h = Arc::clone(&handler);
+                            let counter = Arc::clone(&active_clients);
+                            let _ = thread::Builder::new()
+                                .name("skald-client".to_owned())
+                                .spawn(move || {
+                                    handle_connection(stream, h.as_ref(), max_line, io_timeout);
+                                    counter.fetch_sub(1, Ordering::AcqRel);
+                                });
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(15));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })?;
+
+        Ok(Self {
+            socket_path: config.socket_path,
+            latest_symlink: config.latest_symlink,
+            shutdown,
+        })
+    }
+
+    #[cfg(not(unix))]
+    pub fn bind<F>(_config: ServerConfig, _handler: F) -> Result<Self, TransportError>
+    where
+        F: Fn(Request) -> Response + Send + Sync + 'static,
+    {
+        Err(TransportError::UnsupportedPlatform)
+    }
+}
+
+#[cfg(unix)]
+fn handle_connection<F>(stream: UnixStream, handler: &F, max_line: usize, io_timeout: Duration)
+where
+    F: Fn(Request) -> Response,
+{
+    let _ = stream.set_read_timeout(Some(io_timeout));
+    let _ = stream.set_write_timeout(Some(io_timeout));
+    let Ok(mut writer) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(stream);
+    loop {
+        match read_bounded_line(&mut reader, max_line) {
+            Ok(Some(line)) => {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let resp = match serde_json::from_str::<Request>(&line) {
+                    Ok(req) => {
+                        let req_id = req.id;
+                        handler(req).with_id(req_id)
+                    }
+                    Err(e) => Response::err(ErrorCode::InvalidRequest, format!("invalid json: {e}")),
+                };
+                if write_frame(&mut writer, &resp).is_err() {
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(TransportError::FrameTooLarge(limit)) => {
+                let _ = write_frame(
+                    &mut writer,
+                    &Response::err(
+                        ErrorCode::InvalidRequest,
+                        format!("request exceeds {limit} byte limit"),
+                    ),
+                );
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        let _ = std::fs::remove_file(&self.socket_path);
+        if let Some(ref sym) = self.latest_symlink
+            && std::fs::read_link(sym).ok().as_deref() == Some(self.socket_path.as_path())
+        {
+            let _ = std::fs::remove_file(sym);
+        }
+    }
+}
