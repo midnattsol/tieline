@@ -19,8 +19,8 @@ pub use protocol::{
 #[cfg(unix)]
 pub use transport::verify_peer_credentials;
 pub use transport::{
-    Client, DEFAULT_MAX_CONCURRENT_CLIENTS, DEFAULT_MAX_LINE_BYTES, EventSender, PeerCred, Server,
-    ServerConfig, ServiceEndpoint, Session, TransportError, discover_services,
+    CancelToken, Client, DEFAULT_MAX_CONCURRENT_CLIENTS, DEFAULT_MAX_LINE_BYTES, EventSender,
+    PeerCred, Server, ServerConfig, ServiceEndpoint, Session, TransportError, discover_services,
     discover_services_in, read_bounded_line, resolve_socket_path, skald_pipe_path,
     skald_runtime_dir, write_frame,
 };
@@ -42,6 +42,7 @@ mod tests {
                 scope: CapabilityScope::ReadOnly,
                 expires_at_unix: Some(1_000),
                 token: None,
+                allowed_pid: None,
             },
         );
         assert_eq!(table.scope_for_at("pane:1", 999), CapabilityScope::ReadOnly);
@@ -49,12 +50,20 @@ mod tests {
 
         table.set(
             "pane:secret",
-            Grant::permanent(CapabilityScope::ReadWrite).with_token("tok-123"),
+            Grant::permanent(CapabilityScope::ReadWrite)
+                .with_token("tok-123")
+                .with_pid(4242),
         );
         assert!(!table.allows_read_with_token("pane:secret", None));
         assert!(!table.allows_read_with_token("pane:secret", Some("wrong")));
-        assert!(table.allows_read_with_token("pane:secret", Some("tok-123")));
-        assert!(table.allows_write_with_token("pane:secret", Some("tok-123")));
+        assert_eq!(
+            table.scope_for_full("pane:secret", 100, Some("tok-123"), Some(9999)),
+            CapabilityScope::None
+        );
+        assert_eq!(
+            table.scope_for_full("pane:secret", 100, Some("tok-123"), Some(4242)),
+            CapabilityScope::ReadWrite
+        );
 
         table.set("pane:2", Grant::permanent(CapabilityScope::ReadWrite));
         assert!(table.allows_read("pane:2"));
@@ -98,19 +107,24 @@ mod tests {
                     usage: "list".to_owned(),
                     summary: "List tabs and panes".to_owned(),
                     requires_write: false,
+                    params_schema: Some(json!({ "type": "object", "properties": {} })),
                 },
                 OpSpec {
                     op: "send".to_owned(),
                     usage: "send <pane> <text>".to_owned(),
                     summary: "Write text to a shared pane".to_owned(),
                     requires_write: true,
+                    params_schema: None,
                 },
             ],
-        );
+        )
+        .with_workspace("/home/user/repo");
         let text = m.to_compact_text();
-        assert!(text.contains("edda 0.1.0 (skald/1)"));
+        assert!(text.contains("edda 0.1.0 (skald/1) [/home/user/repo]"));
         assert!(text.contains("[ro] list:"));
         assert!(text.contains("[rw] send <pane> <text>:"));
+        // Compact text must omit verbose JSON schema.
+        assert!(!text.contains("properties"));
     }
 
     #[cfg(unix)]
@@ -269,6 +283,48 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(sender.is_closed());
+
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancel_op_aborts_in_flight_blocking_wait() {
+        let dir = std::env::temp_dir().join(format!("skald-cancel-{}", std::process::id()));
+        let sock = dir.join("cancel.sock");
+
+        let server = Server::bind_streaming(ServerConfig::new(&sock), |req, _peer, events| {
+            if req.op == "wait" {
+                for _ in 0..200 {
+                    if events.is_cancelled() {
+                        return Response::err(ErrorCode::Cancelled, "wait aborted by client");
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Response::ok(json!({ "timed_out": true }))
+            } else {
+                Response::ok(json!({}))
+            }
+        })
+        .expect("bind");
+
+        let sock_clone = sock.clone();
+        let waiter = std::thread::spawn(move || {
+            Client::new(&sock_clone)
+                .call(&Request::new("wait", json!({})).with_id(77))
+                .unwrap()
+        });
+
+        // Wait briefly for `wait` to register, then cancel it from a parallel client call.
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        let cancel_resp = Client::new(&sock).cancel(77).unwrap();
+        assert!(cancel_resp.ok);
+        assert_eq!(cancel_resp.data.unwrap()["cancelled"], true);
+
+        let wait_resp = waiter.join().unwrap();
+        assert!(!wait_resp.ok);
+        assert_eq!(wait_resp.error.unwrap().code, ErrorCode::Cancelled);
 
         drop(server);
         let _ = std::fs::remove_dir_all(&dir);

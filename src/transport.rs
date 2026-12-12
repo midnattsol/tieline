@@ -4,6 +4,7 @@
 //! peer UID/PID verification (`SO_PEERCRED` / `getpeereid`), bounded frame reads, bounded
 //! worker concurrency, persistent client sessions, and multi-tool service discovery.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -276,12 +277,30 @@ pub fn skald_pipe_path(tool: &str, pid: u32) -> PathBuf {
     PathBuf::from(format!(r"\\.\pipe\skald-{tool}-{pid}"))
 }
 
+/// Cooperative cancellation handle for in-flight blocking requests (e.g. `wait`).
+#[derive(Clone, Default)]
+pub struct CancelToken {
+    flag: Arc<AtomicBool>,
+}
+
+impl CancelToken {
+    pub fn cancel(&self) {
+        self.flag.store(true, Ordering::Release);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::Acquire)
+    }
+}
+
 /// Thread-safe handle allowing a streaming `skald` server to push asynchronous `Event` frames
-/// onto a connected client's persistent `Session`.
+/// onto a connected client's persistent `Session`, and to observe client disconnect or explicit
+/// `cancel` requests for the currently running operation.
 #[derive(Clone)]
 pub struct EventSender {
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     closed: Arc<AtomicBool>,
+    active_cancel: Arc<Mutex<CancelToken>>,
 }
 
 impl EventSender {
@@ -289,6 +308,7 @@ impl EventSender {
         Self {
             writer: Arc::new(Mutex::new(Box::new(writer))),
             closed: Arc::new(AtomicBool::new(false)),
+            active_cancel: Arc::new(Mutex::new(CancelToken::default())),
         }
     }
 
@@ -296,6 +316,30 @@ impl EventSender {
     /// Background publisher threads should check this to exit cleanly without leaking.
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` if the current in-flight request was explicitly cancelled (`op: "cancel"`)
+    /// OR the client disconnected.
+    pub fn is_cancelled(&self) -> bool {
+        self.is_closed()
+            || self
+                .active_cancel
+                .lock()
+                .is_ok_and(|t| t.is_cancelled())
+    }
+
+    /// Returns a cloneable `CancelToken` for the current in-flight request.
+    pub fn cancel_token(&self) -> CancelToken {
+        self.active_cancel
+            .lock()
+            .map(|t| t.clone())
+            .unwrap_or_default()
+    }
+
+    fn set_cancel_token(&self, token: CancelToken) {
+        if let Ok(mut slot) = self.active_cancel.lock() {
+            *slot = token;
+        }
     }
 
     fn mark_closed(&self) {
@@ -446,6 +490,12 @@ impl Client {
         let mut session = self.connect_session()?;
         session.call(req)
     }
+
+    /// Sends a built-in `"cancel"` request for an in-flight operation `target_id` on the server
+    /// (safe to call from another thread while a `Session` is blocked in `wait`).
+    pub fn cancel(&self, target_id: u64) -> Result<Response, TransportError> {
+        self.call(&Request::cancel(target_id))
+    }
 }
 
 /// Configuration for binding a `skald` local server.
@@ -535,6 +585,7 @@ impl Server {
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_bg = Arc::clone(&shutdown);
         let active_clients = Arc::new(AtomicUsize::new(0));
+        let in_flight: Arc<Mutex<HashMap<u64, CancelToken>>> = Arc::new(Mutex::new(HashMap::new()));
         let handler = Arc::new(handler);
         let max_clients = config.max_concurrent_clients.max(1);
         let max_line = config.max_line_bytes.max(1024);
@@ -582,10 +633,11 @@ impl Server {
                     }
                     let h = Arc::clone(&handler);
                     let counter = Arc::clone(&active_clients);
+                    let reg = Arc::clone(&in_flight);
                     let _ = thread::Builder::new()
                         .name("skald-client".to_owned())
                         .spawn(move || {
-                            handle_connection(stream, peer, h.as_ref(), max_line, io_timeout);
+                            handle_connection(stream, peer, h.as_ref(), &reg, max_line, io_timeout);
                             counter.fetch_sub(1, Ordering::AcqRel);
                         });
                 }
@@ -620,6 +672,7 @@ fn handle_connection<F>(
     stream: UnixStream,
     peer: PeerCred,
     handler: &F,
+    in_flight: &Mutex<HashMap<u64, CancelToken>>,
     max_line: usize,
     io_timeout: Duration,
 ) where
@@ -632,7 +685,7 @@ fn handle_connection<F>(
     };
     let events = EventSender::new(writer_stream);
     let mut reader = BufReader::new(stream);
-    handle_stream_loop(&mut reader, &events, peer, handler, max_line);
+    handle_stream_loop(&mut reader, &events, peer, handler, in_flight, max_line);
 }
 
 #[cfg(any(unix, windows))]
@@ -641,6 +694,7 @@ fn handle_stream_loop<R, F>(
     events: &EventSender,
     peer: PeerCred,
     handler: &F,
+    in_flight: &Mutex<HashMap<u64, CancelToken>>,
     max_line: usize,
 ) where
     R: io::Read,
@@ -653,9 +707,38 @@ fn handle_stream_loop<R, F>(
                     continue;
                 }
                 let resp = match serde_json::from_str::<Request>(&line) {
+                    Ok(req) if req.op == "cancel" => {
+                        let req_id = req.id;
+                        let target = req.params.get("target_id").and_then(serde_json::Value::as_u64);
+                        let cancelled = target
+                            .and_then(|tid| in_flight.lock().ok()?.get(&tid).cloned())
+                            .map(|tok| {
+                                tok.cancel();
+                                true
+                            })
+                            .unwrap_or(false);
+                        Response::ok(serde_json::json!({
+                            "cancelled": cancelled,
+                            "target_id": target,
+                        }))
+                        .with_id(req_id)
+                    }
                     Ok(req) => {
                         let req_id = req.id;
-                        handler(req, peer, events).with_id(req_id)
+                        let token = CancelToken::default();
+                        events.set_cancel_token(token.clone());
+                        if let Some(id) = req_id
+                            && let Ok(mut map) = in_flight.lock()
+                        {
+                            map.insert(id, token);
+                        }
+                        let resp = handler(req, peer, events).with_id(req_id);
+                        if let Some(id) = req_id
+                            && let Ok(mut map) = in_flight.lock()
+                        {
+                            map.remove(&id);
+                        }
+                        resp
                     }
                     Err(e) => Response::err(ErrorCode::InvalidRequest, format!("invalid json: {e}")),
                 };
@@ -724,6 +807,7 @@ mod win_pipe {
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_bg = Arc::clone(&shutdown);
         let active_clients = Arc::new(AtomicUsize::new(0));
+        let in_flight: Arc<Mutex<HashMap<u64, CancelToken>>> = Arc::new(Mutex::new(HashMap::new()));
         let handler = Arc::new(handler);
         let max_clients = config.max_concurrent_clients.max(1);
         let max_line = config.max_line_bytes.max(1024);
@@ -766,6 +850,7 @@ mod win_pipe {
                     }
                     let h = Arc::clone(&handler);
                     let counter = Arc::clone(&active_clients);
+                    let reg = Arc::clone(&in_flight);
                     let _ = thread::Builder::new()
                         .name("skald-win-client".to_owned())
                         .spawn(move || {
@@ -773,7 +858,14 @@ mod win_pipe {
                                 let events = EventSender::new(writer);
                                 let mut reader = BufReader::new(file);
                                 let peer = PeerCred { uid: 0, pid: None };
-                                handle_stream_loop(&mut reader, &events, peer, h.as_ref(), max_line);
+                                handle_stream_loop(
+                                    &mut reader,
+                                    &events,
+                                    peer,
+                                    h.as_ref(),
+                                    &reg,
+                                    max_line,
+                                );
                             }
                             counter.fetch_sub(1, Ordering::AcqRel);
                         });

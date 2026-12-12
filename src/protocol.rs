@@ -21,20 +21,28 @@ pub enum WaitCondition {
 }
 
 /// Compact 1-line operation descriptor (avoids multi-KB JSON Schema bloat in LLM context).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// `params_schema` is optional and omitted by `Manifest::to_compact_text()`, enabling MCP/ACP
+/// bridges to expose typed schemas without penalizing direct `skald` LLM clients.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OpSpec {
     pub op: String,
     pub usage: String,
     pub summary: String,
     pub requires_write: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params_schema: Option<Value>,
 }
 
 /// Self-describing tool manifest returned by the built-in `"describe"` op.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Manifest {
     pub protocol: String,
     pub tool: String,
     pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub metadata: Value,
     pub ops: Vec<OpSpec>,
 }
 
@@ -44,13 +52,29 @@ impl Manifest {
             protocol: "skald/1".to_owned(),
             tool: tool.into(),
             version: version.into(),
+            workspace: None,
+            metadata: Value::Null,
             ops,
         }
     }
 
+    pub fn with_workspace(mut self, workspace: impl Into<String>) -> Self {
+        self.workspace = Some(workspace.into());
+        self
+    }
+
+    pub fn with_metadata(mut self, metadata: Value) -> Self {
+        self.metadata = metadata;
+        self
+    }
+
     /// Formats the manifest into a compact, token-efficient summary (~60–100 tokens total).
+    /// Intentionally omits `params_schema` to keep LLM prompt overhead minimal.
     pub fn to_compact_text(&self) -> String {
-        let mut out = format!("{} {} ({})\n", self.tool, self.version, self.protocol);
+        let mut out = match &self.workspace {
+            Some(ws) => format!("{} {} ({}) [{}]\n", self.tool, self.version, self.protocol, ws),
+            None => format!("{} {} ({})\n", self.tool, self.version, self.protocol),
+        };
         for spec in &self.ops {
             let mode = if spec.requires_write { "rw" } else { "ro" };
             out.push_str(&format!("- [{}] {}: {}\n", mode, spec.usage, spec.summary));
@@ -87,6 +111,16 @@ impl Request {
         }
     }
 
+    pub fn with_id(mut self, id: u64) -> Self {
+        self.id = Some(id);
+        self
+    }
+
+    /// Builds a built-in `"cancel"` request targeting an in-flight request by `target_id`.
+    pub fn cancel(target_id: u64) -> Self {
+        Self::new("cancel", serde_json::json!({ "target_id": target_id }))
+    }
+
     pub fn with_cursor(mut self, cursor: u64) -> Self {
         self.cursor = Some(cursor);
         self
@@ -106,6 +140,7 @@ pub enum ErrorCode {
     NotFound,
     InvalidRequest,
     Timeout,
+    Cancelled,
     Busy,
     Internal,
 }
@@ -237,7 +272,7 @@ impl CapabilityScope {
 }
 
 /// Active capability grant for a resource (e.g. a pane ID, workspace, or DB handle)
-/// with optional Unix-epoch expiration and optional ephemeral bearer token.
+/// with optional Unix-epoch expiration, ephemeral bearer token, and peer PID binding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Grant {
     pub scope: CapabilityScope,
@@ -245,6 +280,8 @@ pub struct Grant {
     pub expires_at_unix: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_pid: Option<u32>,
 }
 
 impl Grant {
@@ -253,6 +290,7 @@ impl Grant {
             scope,
             expires_at_unix: None,
             token: None,
+            allowed_pid: None,
         }
     }
 
@@ -261,12 +299,19 @@ impl Grant {
             scope,
             expires_at_unix: Some(unix_now_secs().saturating_add(ttl_secs)),
             token: None,
+            allowed_pid: None,
         }
     }
 
     /// Binds this grant to an ephemeral session token (validated in constant time).
     pub fn with_token(mut self, token: impl Into<String>) -> Self {
         self.token = Some(token.into());
+        self
+    }
+
+    /// Binds this grant strictly to a kernel-verified peer PID (`SO_PEERCRED`).
+    pub fn with_pid(mut self, pid: u32) -> Self {
+        self.allowed_pid = Some(pid);
         self
     }
 
@@ -278,6 +323,14 @@ impl Grant {
         match (&self.token, provided) {
             (None, _) => true,
             (Some(expected), Some(actual)) => constant_time_eq(expected.as_bytes(), actual.as_bytes()),
+            (Some(_), None) => false,
+        }
+    }
+
+    pub fn matches_pid(&self, peer_pid: Option<u32>) -> bool {
+        match (self.allowed_pid, peer_pid) {
+            (None, _) => true,
+            (Some(expected), Some(actual)) => expected == actual,
             (Some(_), None) => false,
         }
     }
@@ -332,9 +385,20 @@ impl GrantTable {
         now_unix: u64,
         token: Option<&str>,
     ) -> CapabilityScope {
+        self.scope_for_full(resource, now_unix, token, None)
+    }
+
+    /// Evaluates the grant checking TTL, constant-time bearer token, AND optional kernel peer PID.
+    pub fn scope_for_full(
+        &self,
+        resource: &str,
+        now_unix: u64,
+        token: Option<&str>,
+        peer_pid: Option<u32>,
+    ) -> CapabilityScope {
         self.grants
             .get(resource)
-            .filter(|g| g.is_active_at(now_unix) && g.matches_token(token))
+            .filter(|g| g.is_active_at(now_unix) && g.matches_token(token) && g.matches_pid(peer_pid))
             .map_or(CapabilityScope::None, |g| g.scope)
     }
 
