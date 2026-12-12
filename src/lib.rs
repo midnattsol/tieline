@@ -159,7 +159,11 @@ mod tests {
         assert_eq!(r1.data, Some(json!({ "pong": true })));
 
         let r2 = client
-            .call(&Request::new("delta", json!({})).with_cursor(10).with_max_bytes(512))
+            .call(
+                &Request::new("delta", json!({}))
+                    .with_cursor(10)
+                    .with_max_bytes(512),
+            )
             .unwrap();
         assert!(r2.ok);
         assert_eq!(r2.cursor, Some(42));
@@ -268,11 +272,12 @@ mod tests {
             std::sync::Arc::new(std::sync::Mutex::new(None));
         let saved_bg = std::sync::Arc::clone(&saved);
 
-        let server = Server::bind_streaming(ServerConfig::new(&sock), move |_req, _peer, events| {
-            *saved_bg.lock().unwrap() = Some(events.clone());
-            Response::ok(json!({ "ok": true }))
-        })
-        .expect("bind");
+        let server =
+            Server::bind_streaming(ServerConfig::new(&sock), move |_req, _peer, events| {
+                *saved_bg.lock().unwrap() = Some(events.clone());
+                Response::ok(json!({ "ok": true }))
+            })
+            .expect("bind");
 
         let mut session = Client::new(&sock).connect_session().expect("session");
         assert!(session.call(&Request::new("hi", json!({}))).unwrap().ok);
@@ -381,8 +386,10 @@ mod tests {
 
         // Sibling directory with shared string prefix (`/cynamon-v2`) must NOT match `/cynamon`
         // when another exact workspace is present; verify component-level matching directly.
-        assert!(!std::path::Path::new("/home/user/cynamon-v2")
-            .starts_with(std::path::Path::new("/home/user/cynamon")));
+        assert!(
+            !std::path::Path::new("/home/user/cynamon-v2")
+                .starts_with(std::path::Path::new("/home/user/cynamon"))
+        );
 
         // Auth hook blocks write ops while allowing read ops.
         let r_read = hub.call_with_auth("edda", &Request::new("list", json!({})), |_, _, spec| {

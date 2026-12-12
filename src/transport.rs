@@ -321,11 +321,7 @@ impl EventSender {
     /// Returns `true` if the current in-flight request was explicitly cancelled (`op: "cancel"`)
     /// OR the client disconnected.
     pub fn is_cancelled(&self) -> bool {
-        self.is_closed()
-            || self
-                .active_cancel
-                .lock()
-                .is_ok_and(|t| t.is_cancelled())
+        self.is_closed() || self.active_cancel.lock().is_ok_and(|t| t.is_cancelled())
     }
 
     /// Returns a cloneable `CancelToken` for the current in-flight request.
@@ -734,7 +730,10 @@ fn handle_stream_loop<R, F>(
                 let resp = match serde_json::from_str::<Request>(&line) {
                     Ok(req) if req.op == "cancel" => {
                         let req_id = req.id;
-                        let target = req.params.get("target_id").and_then(serde_json::Value::as_u64);
+                        let target = req
+                            .params
+                            .get("target_id")
+                            .and_then(serde_json::Value::as_u64);
                         // Scope cancellation strictly to the caller's kernel-verified PID so two
                         // distinct clients reusing `id: 1` can never cancel each other.
                         let cancelled = target
@@ -769,7 +768,9 @@ fn handle_stream_loop<R, F>(
                         };
                         handler(req, peer, events).with_id(req_id)
                     }
-                    Err(e) => Response::err(ErrorCode::InvalidRequest, format!("invalid json: {e}")),
+                    Err(e) => {
+                        Response::err(ErrorCode::InvalidRequest, format!("invalid json: {e}"))
+                    }
                 };
                 if events.send_response(&resp).is_err() {
                     break;
@@ -818,10 +819,7 @@ mod win_pipe {
             default_timeout: u32,
             security: *mut std::ffi::c_void,
         ) -> *mut std::ffi::c_void;
-        fn ConnectNamedPipe(
-            pipe: *mut std::ffi::c_void,
-            overlapped: *mut std::ffi::c_void,
-        ) -> i32;
+        fn ConnectNamedPipe(pipe: *mut std::ffi::c_void, overlapped: *mut std::ffi::c_void) -> i32;
         fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
     }
 

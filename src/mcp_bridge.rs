@@ -90,7 +90,10 @@ where
                     "error": { "code": -32602, "message": format!("unknown tool: {name}") }
                 })
             } else {
-                let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                let args = params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
                 let Some(service) = args.get("service").and_then(Value::as_str) else {
                     return Some(
                         json!({

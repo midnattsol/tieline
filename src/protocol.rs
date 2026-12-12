@@ -72,7 +72,10 @@ impl Manifest {
     /// Intentionally omits `params_schema` to keep LLM prompt overhead minimal.
     pub fn to_compact_text(&self) -> String {
         let mut out = match &self.workspace {
-            Some(ws) => format!("{} {} ({}) [{}]\n", self.tool, self.version, self.protocol, ws),
+            Some(ws) => format!(
+                "{} {} ({}) [{}]\n",
+                self.tool, self.version, self.protocol, ws
+            ),
             None => format!("{} {} ({})\n", self.tool, self.version, self.protocol),
         };
         for spec in &self.ops {
@@ -322,7 +325,9 @@ impl Grant {
     pub fn matches_token(&self, provided: Option<&str>) -> bool {
         match (&self.token, provided) {
             (None, _) => true,
-            (Some(expected), Some(actual)) => constant_time_eq(expected.as_bytes(), actual.as_bytes()),
+            (Some(expected), Some(actual)) => {
+                constant_time_eq(expected.as_bytes(), actual.as_bytes())
+            }
             (Some(_), None) => false,
         }
     }
@@ -398,7 +403,9 @@ impl GrantTable {
     ) -> CapabilityScope {
         self.grants
             .get(resource)
-            .filter(|g| g.is_active_at(now_unix) && g.matches_token(token) && g.matches_pid(peer_pid))
+            .filter(|g| {
+                g.is_active_at(now_unix) && g.matches_token(token) && g.matches_pid(peer_pid)
+            })
             .map_or(CapabilityScope::None, |g| g.scope)
     }
 
