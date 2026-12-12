@@ -14,12 +14,14 @@ use serde_json::json;
 use crate::protocol::{ErrorCode, Manifest, OpSpec, Request, Response};
 use crate::transport::{Client, ServiceEndpoint, Session, discover_services, discover_services_in};
 
-/// A discovered live `skald` service with its cached `Manifest`.
+/// A discovered live `skald` service with its cached [`Manifest`].
 #[derive(Debug, Clone)]
 pub struct HubService {
     /// Stable routing key (e.g. `"edda"` when unique, or `"edda@1234"` when multiple instances exist).
     pub id: String,
+    /// Discovered local IPC endpoint metadata.
     pub endpoint: ServiceEndpoint,
+    /// Cached `skald/1` manifest returned by `"describe"`.
     pub manifest: Manifest,
 }
 
@@ -50,6 +52,7 @@ impl Default for Hub {
 }
 
 impl Hub {
+    /// Creates an empty [`Hub`] with a 30s default I/O timeout.
     pub fn new() -> Self {
         Self {
             services: Vec::new(),
@@ -60,6 +63,7 @@ impl Hub {
         }
     }
 
+    /// Overrides the per-call IPC timeout.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
@@ -111,6 +115,7 @@ impl Hub {
         }
     }
 
+    /// Returns the currently cached live services.
     pub fn services(&self) -> &[HubService] {
         &self.services
     }

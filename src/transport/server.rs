@@ -1,0 +1,437 @@
+//! Local `skald` NDJSON server, cooperative cancellation, and streaming `EventSender`.
+
+use std::collections::HashMap;
+use std::io::{self, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener, UnixStream};
+
+use crate::protocol::{ErrorCode, Event, Request, Response};
+
+#[cfg(unix)]
+use super::discovery::verify_peer_credentials;
+use super::framing::{read_bounded_line, write_frame};
+use super::{DEFAULT_MAX_CONCURRENT_CLIENTS, DEFAULT_MAX_LINE_BYTES, PeerCred, TransportError};
+
+#[cfg(any(unix, windows))]
+pub(super) type InFlightMap = Mutex<HashMap<(Option<u32>, u64), Vec<CancelToken>>>;
+
+/// Cooperative cancellation handle for in-flight blocking requests (e.g. `wait`).
+#[derive(Clone, Default)]
+pub struct CancelToken {
+    flag: Arc<AtomicBool>,
+}
+
+impl CancelToken {
+    /// Marks the associated operation as cancelled.
+    pub fn cancel(&self) {
+        self.flag.store(true, Ordering::Release);
+    }
+
+    /// Returns `true` once [`Self::cancel`] has been called.
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::Acquire)
+    }
+}
+
+/// Thread-safe handle allowing a streaming `skald` server to push asynchronous [`Event`] frames
+/// onto a connected client's persistent session and observe disconnect or cancellation.
+#[derive(Clone)]
+pub struct EventSender {
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    closed: Arc<AtomicBool>,
+    active_cancel: Arc<Mutex<CancelToken>>,
+}
+
+impl EventSender {
+    pub(super) fn new<W: Write + Send + 'static>(writer: W) -> Self {
+        Self {
+            writer: Arc::new(Mutex::new(Box::new(writer))),
+            closed: Arc::new(AtomicBool::new(false)),
+            active_cancel: Arc::new(Mutex::new(CancelToken::default())),
+        }
+    }
+
+    /// Returns `true` once the client session has disconnected or closed.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` if the current in-flight request was cancelled (`op: "cancel"`) or closed.
+    pub fn is_cancelled(&self) -> bool {
+        self.is_closed() || self.active_cancel.lock().is_ok_and(|t| t.is_cancelled())
+    }
+
+    /// Returns a cloneable [`CancelToken`] for the current in-flight request.
+    pub fn cancel_token(&self) -> CancelToken {
+        self.active_cancel
+            .lock()
+            .map(|t| t.clone())
+            .unwrap_or_default()
+    }
+
+    fn set_cancel_token(&self, token: CancelToken) {
+        if let Ok(mut slot) = self.active_cancel.lock() {
+            *slot = token;
+        }
+    }
+
+    fn mark_closed(&self) {
+        self.closed.store(true, Ordering::Release);
+    }
+
+    /// Pushes a single NDJSON [`Event`] frame to the connected client.
+    pub fn send(&self, event: &Event) -> Result<(), TransportError> {
+        if self.is_closed() {
+            return Err(TransportError::Io(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "client session closed",
+            )));
+        }
+        let mut w = self
+            .writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let res = write_frame(&mut *w, event);
+        if res.is_err() {
+            self.mark_closed();
+        }
+        res
+    }
+
+    fn send_response(&self, resp: &Response) -> Result<(), TransportError> {
+        let mut w = self
+            .writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let res = write_frame(&mut *w, resp);
+        if res.is_err() {
+            self.mark_closed();
+        }
+        res
+    }
+}
+
+/// Configuration for binding a `skald` local server.
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    /// Filesystem path of the Unix socket or Windows Named Pipe.
+    pub socket_path: PathBuf,
+    /// Optional atomic symlink updated to point to `socket_path` (Unix only).
+    pub latest_symlink: Option<PathBuf>,
+    /// Maximum concurrent client worker threads allowed.
+    pub max_concurrent_clients: usize,
+    /// Maximum NDJSON request line length in bytes.
+    pub max_line_bytes: usize,
+    /// Per-connection read/write timeout.
+    pub io_timeout: Duration,
+}
+
+impl ServerConfig {
+    /// Creates a server configuration with hardened defaults.
+    pub fn new(socket_path: impl Into<PathBuf>) -> Self {
+        Self {
+            socket_path: socket_path.into(),
+            latest_symlink: None,
+            max_concurrent_clients: DEFAULT_MAX_CONCURRENT_CLIENTS,
+            max_line_bytes: DEFAULT_MAX_LINE_BYTES,
+            io_timeout: Duration::from_secs(35),
+        }
+    }
+
+    /// Configures an atomic `latest` symlink pointing to `socket_path`.
+    pub fn with_latest_symlink(mut self, path: impl Into<PathBuf>) -> Self {
+        self.latest_symlink = Some(path.into());
+        self
+    }
+}
+
+/// Running local `skald` NDJSON server. Cleans up its socket file cleanly on [`Drop`].
+pub struct Server {
+    pub(super) socket_path: PathBuf,
+    pub(super) latest_symlink: Option<PathBuf>,
+    pub(super) shutdown: Arc<AtomicBool>,
+}
+
+impl Server {
+    /// Returns the bound socket or Named Pipe path.
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    /// Binds a local `skald` server with a simple `Request -> Response` handler.
+    pub fn bind<F>(config: ServerConfig, handler: F) -> Result<Self, TransportError>
+    where
+        F: Fn(Request) -> Response + Send + Sync + 'static,
+    {
+        Self::bind_with_peer(config, move |req, _peer| handler(req))
+    }
+
+    /// Binds a local `skald` server whose handler also receives kernel-verified [`PeerCred`].
+    pub fn bind_with_peer<F>(config: ServerConfig, handler: F) -> Result<Self, TransportError>
+    where
+        F: Fn(Request, PeerCred) -> Response + Send + Sync + 'static,
+    {
+        Self::bind_streaming(config, move |req, peer, _events| handler(req, peer))
+    }
+
+    /// Binds a local `skald` server whose handler receives an [`EventSender`] for push streaming
+    /// and cooperative cancellation.
+    #[cfg(unix)]
+    pub fn bind_streaming<F>(config: ServerConfig, handler: F) -> Result<Self, TransportError>
+    where
+        F: Fn(Request, PeerCred, &EventSender) -> Response + Send + Sync + 'static,
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        if let Some(parent) = config.socket_path.parent() {
+            std::fs::create_dir_all(parent)?;
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let _ = std::fs::remove_file(&config.socket_path);
+
+        let listener = UnixListener::bind(&config.socket_path)?;
+        if let Err(e) =
+            std::fs::set_permissions(&config.socket_path, std::fs::Permissions::from_mode(0o600))
+        {
+            let _ = std::fs::remove_file(&config.socket_path);
+            return Err(TransportError::Io(e));
+        }
+
+        if let Some(ref sym) = config.latest_symlink {
+            let tmp = sym.with_extension(format!("tmp.{}", std::process::id()));
+            let _ = std::fs::remove_file(&tmp);
+            if std::os::unix::fs::symlink(&config.socket_path, &tmp).is_ok() {
+                let _ = std::fs::rename(&tmp, sym);
+            }
+        }
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_bg = Arc::clone(&shutdown);
+        let active_clients = Arc::new(AtomicUsize::new(0));
+        let in_flight: Arc<InFlightMap> = Arc::new(Mutex::new(HashMap::new()));
+        let handler = Arc::new(handler);
+        let max_clients = config.max_concurrent_clients.max(1);
+        let max_line = config.max_line_bytes.max(1024);
+        let io_timeout = config.io_timeout;
+
+        thread::Builder::new()
+            .name("skald-accept".to_owned())
+            .spawn(move || {
+                // Blocking `accept()` = 0 wakeups / 0% CPU when idle; `Drop` wakes it cleanly.
+                for incoming in listener.incoming() {
+                    if shutdown_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let mut stream = match incoming {
+                        Ok(s) => s,
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => {
+                            if shutdown_bg.load(Ordering::Acquire) {
+                                break;
+                            }
+                            continue;
+                        }
+                    };
+                    if shutdown_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let peer = match verify_peer_credentials(&stream) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            let _ = write_frame(
+                                &mut stream,
+                                &Response::err(ErrorCode::Denied, e.to_string()),
+                            );
+                            continue;
+                        }
+                    };
+                    let prev = active_clients.fetch_add(1, Ordering::AcqRel);
+                    if prev >= max_clients {
+                        active_clients.fetch_sub(1, Ordering::AcqRel);
+                        let _ = write_frame(
+                            &mut stream,
+                            &Response::err(ErrorCode::Busy, "too many concurrent clients"),
+                        );
+                        continue;
+                    }
+                    let h = Arc::clone(&handler);
+                    let counter = Arc::clone(&active_clients);
+                    let reg = Arc::clone(&in_flight);
+                    let _ = thread::Builder::new()
+                        .name("skald-client".to_owned())
+                        .spawn(move || {
+                            handle_connection(stream, peer, h.as_ref(), &reg, max_line, io_timeout);
+                            counter.fetch_sub(1, Ordering::AcqRel);
+                        });
+                }
+            })?;
+
+        Ok(Self {
+            socket_path: config.socket_path,
+            latest_symlink: config.latest_symlink,
+            shutdown,
+        })
+    }
+
+    /// Binds a Windows Named Pipe `skald` server with streaming and cancellation support.
+    #[cfg(windows)]
+    pub fn bind_streaming<F>(config: ServerConfig, handler: F) -> Result<Self, TransportError>
+    where
+        F: Fn(Request, PeerCred, &EventSender) -> Response + Send + Sync + 'static,
+    {
+        super::windows::bind_named_pipe(config, handler)
+    }
+
+    /// Unsupported on platforms without Unix sockets or Windows Named Pipes.
+    #[cfg(not(any(unix, windows)))]
+    pub fn bind_streaming<F>(_config: ServerConfig, _handler: F) -> Result<Self, TransportError>
+    where
+        F: Fn(Request, PeerCred, &EventSender) -> Response + Send + Sync + 'static,
+    {
+        Err(TransportError::UnsupportedPlatform)
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        #[cfg(unix)]
+        {
+            let _ = UnixStream::connect(&self.socket_path);
+        }
+        let _ = std::fs::remove_file(&self.socket_path);
+        if let Some(ref sym) = self.latest_symlink
+            && std::fs::read_link(sym).ok().as_deref() == Some(self.socket_path.as_path())
+        {
+            let _ = std::fs::remove_file(sym);
+        }
+    }
+}
+
+#[cfg(any(unix, windows))]
+struct CancelGuard<'a> {
+    in_flight: &'a InFlightMap,
+    key: Option<(Option<u32>, u64)>,
+    token: CancelToken,
+}
+
+#[cfg(any(unix, windows))]
+impl Drop for CancelGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(key) = self.key
+            && let Ok(mut map) = self.in_flight.lock()
+            && let Some(list) = map.get_mut(&key)
+        {
+            list.retain(|t| !Arc::ptr_eq(&t.flag, &self.token.flag));
+            if list.is_empty() {
+                map.remove(&key);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn handle_connection<F>(
+    stream: UnixStream,
+    peer: PeerCred,
+    handler: &F,
+    in_flight: &InFlightMap,
+    max_line: usize,
+    io_timeout: Duration,
+) where
+    F: Fn(Request, PeerCred, &EventSender) -> Response,
+{
+    let _ = stream.set_read_timeout(Some(io_timeout));
+    let _ = stream.set_write_timeout(Some(io_timeout));
+    let Ok(writer_stream) = stream.try_clone() else {
+        return;
+    };
+    let events = EventSender::new(writer_stream);
+    let mut reader = BufReader::new(stream);
+    handle_stream_loop(&mut reader, &events, peer, handler, in_flight, max_line);
+}
+
+#[cfg(any(unix, windows))]
+pub(super) fn handle_stream_loop<R, F>(
+    reader: &mut BufReader<R>,
+    events: &EventSender,
+    peer: PeerCred,
+    handler: &F,
+    in_flight: &InFlightMap,
+    max_line: usize,
+) where
+    R: io::Read,
+    F: Fn(Request, PeerCred, &EventSender) -> Response,
+{
+    loop {
+        match read_bounded_line(reader, max_line) {
+            Ok(Some(line)) => {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let resp = match serde_json::from_str::<Request>(&line) {
+                    Ok(req) if req.op == "cancel" => {
+                        let req_id = req.id;
+                        let target = req
+                            .params
+                            .get("target_id")
+                            .and_then(serde_json::Value::as_u64);
+                        let cancelled = target
+                            .and_then(|tid| in_flight.lock().ok()?.get(&(peer.pid, tid)).cloned())
+                            .map(|tokens| {
+                                for tok in &tokens {
+                                    tok.cancel();
+                                }
+                                !tokens.is_empty()
+                            })
+                            .unwrap_or(false);
+                        Response::ok(serde_json::json!({
+                            "cancelled": cancelled,
+                            "target_id": target,
+                        }))
+                        .with_id(req_id)
+                    }
+                    Ok(req) => {
+                        let req_id = req.id;
+                        let token = CancelToken::default();
+                        events.set_cancel_token(token.clone());
+                        let key = req_id.map(|id| (peer.pid, id));
+                        if let Some(k) = key
+                            && let Ok(mut map) = in_flight.lock()
+                        {
+                            map.entry(k).or_default().push(token.clone());
+                        }
+                        let _guard = CancelGuard {
+                            in_flight,
+                            key,
+                            token,
+                        };
+                        handler(req, peer, events).with_id(req_id)
+                    }
+                    Err(e) => {
+                        Response::err(ErrorCode::InvalidRequest, format!("invalid json: {e}"))
+                    }
+                };
+                if events.send_response(&resp).is_err() {
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(TransportError::FrameTooLarge(limit)) => {
+                let _ = events.send_response(&Response::err(
+                    ErrorCode::InvalidRequest,
+                    format!("request exceeds {limit} byte limit"),
+                ));
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    events.mark_closed();
+}
