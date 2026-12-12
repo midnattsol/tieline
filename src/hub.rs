@@ -22,10 +22,16 @@ pub struct HubService {
 }
 
 /// Multi-service `skald` router for harnesses.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Hub {
     services: Vec<HubService>,
     timeout: Duration,
+}
+
+impl Default for Hub {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Hub {
@@ -89,19 +95,18 @@ impl Hub {
             .or_else(|| self.services.iter().find(|s| s.endpoint.tool == service))
     }
 
-    /// Picks the best matching service for `tool` and `workspace` (matching exact or prefix
-    /// workspace path first, then falling back to the first instance of `tool`).
+    /// Picks the best matching service for `tool` and `workspace` (matching component-aligned
+    /// path ancestry first, then falling back to the first instance of `tool`).
     pub fn select_for_workspace(&self, tool: &str, workspace: &str) -> Option<&HubService> {
-        let norm = workspace.trim_end_matches('/');
+        let target = Path::new(workspace);
         self.services
             .iter()
             .filter(|s| s.endpoint.tool == tool)
             .find(|s| {
-                s.manifest
-                    .workspace
-                    .as_deref()
-                    .map(|w| w.trim_end_matches('/'))
-                    .is_some_and(|w| w == norm || w.starts_with(norm) || norm.starts_with(w))
+                s.manifest.workspace.as_deref().is_some_and(|w| {
+                    let wp = Path::new(w);
+                    wp == target || wp.starts_with(target) || target.starts_with(wp)
+                })
             })
             .or_else(|| self.services.iter().find(|s| s.endpoint.tool == tool))
     }

@@ -252,14 +252,14 @@ pub fn read_bounded_line<R: BufRead>(
     Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
 }
 
-/// Writes a serialized NDJSON response/request frame followed by `\n` and flushes.
+/// Writes a serialized NDJSON response/request frame followed by `\n` in a single write syscall.
 pub fn write_frame<W: Write, T: serde::Serialize>(
     writer: &mut W,
     value: &T,
 ) -> Result<(), TransportError> {
-    let json = serde_json::to_string(value)?;
+    let mut json = serde_json::to_string(value)?;
+    json.push('\n');
     writer.write_all(json.as_bytes())?;
-    writer.write_all(b"\n")?;
     writer.flush()?;
     Ok(())
 }
@@ -689,6 +689,23 @@ fn handle_connection<F>(
 }
 
 #[cfg(any(unix, windows))]
+struct CancelGuard<'a> {
+    in_flight: &'a Mutex<HashMap<u64, CancelToken>>,
+    id: Option<u64>,
+}
+
+#[cfg(any(unix, windows))]
+impl Drop for CancelGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id
+            && let Ok(mut map) = self.in_flight.lock()
+        {
+            map.remove(&id);
+        }
+    }
+}
+
+#[cfg(any(unix, windows))]
 fn handle_stream_loop<R, F>(
     reader: &mut BufReader<R>,
     events: &EventSender,
@@ -732,13 +749,11 @@ fn handle_stream_loop<R, F>(
                         {
                             map.insert(id, token);
                         }
-                        let resp = handler(req, peer, events).with_id(req_id);
-                        if let Some(id) = req_id
-                            && let Ok(mut map) = in_flight.lock()
-                        {
-                            map.remove(&id);
-                        }
-                        resp
+                        let _guard = CancelGuard {
+                            in_flight,
+                            id: req_id,
+                        };
+                        handler(req, peer, events).with_id(req_id)
                     }
                     Err(e) => Response::err(ErrorCode::InvalidRequest, format!("invalid json: {e}")),
                 };

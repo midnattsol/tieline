@@ -5,12 +5,13 @@
 //! giving ACP / MCP-only agents full access to local `skald` tools with ~80 tokens of schema
 //! overhead instead of multi-KB per-tool schemas.
 
-use std::io::{self, BufRead, Write};
+use std::io::{self, Write};
 
 use serde_json::{Value, json};
 
 use crate::hub::{Hub, HubService};
 use crate::protocol::{OpSpec, Request};
+use crate::transport::{DEFAULT_MAX_LINE_BYTES, TransportError, read_bounded_line};
 
 /// Processes a single NDJSON MCP JSON-RPC 2.0 request line against `hub` and an optional
 /// harness authorization hook. Returns `None` for notifications (no reply expected).
@@ -136,23 +137,42 @@ where
     Some(resp.to_string())
 }
 
-/// Runs a blocking stdio MCP JSON-RPC 2.0 server backed by `hub`.
+/// Runs a blocking stdio MCP JSON-RPC 2.0 server backed by `hub` with bounded line reads.
 pub fn run_mcp_stdio<F>(hub: &mut Hub, mut authorize: F) -> io::Result<()>
 where
     F: FnMut(&HubService, &Request, Option<&OpSpec>) -> Result<(), String>,
 {
     let stdin = io::stdin();
     let stdout = io::stdout();
+    let mut reader = stdin.lock();
     let mut out = stdout.lock();
-    for line in stdin.lock().lines() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        if let Some(reply) = handle_mcp_line(hub, &line, &mut authorize) {
-            out.write_all(reply.as_bytes())?;
-            out.write_all(b"\n")?;
-            out.flush()?;
+    loop {
+        match read_bounded_line(&mut reader, DEFAULT_MAX_LINE_BYTES) {
+            Ok(Some(line)) => {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                if let Some(reply) = handle_mcp_line(hub, &line, &mut authorize) {
+                    let mut frame = reply;
+                    frame.push('\n');
+                    out.write_all(frame.as_bytes())?;
+                    out.flush()?;
+                }
+            }
+            Ok(None) => break,
+            Err(TransportError::FrameTooLarge(limit)) => {
+                let err = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32600, "message": format!("frame exceeds {limit} bytes") }
+                });
+                let mut frame = err.to_string();
+                frame.push('\n');
+                out.write_all(frame.as_bytes())?;
+                out.flush()?;
+            }
+            Err(TransportError::Io(e)) => return Err(e),
+            Err(e) => return Err(io::Error::other(e.to_string())),
         }
     }
     Ok(())

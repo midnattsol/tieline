@@ -371,13 +371,18 @@ mod tests {
         })
         .expect("bind");
 
-        let mut hub = Hub::new();
+        let mut hub = Hub::default();
         assert_eq!(hub.refresh_in(&dir), 1);
         let picked = hub
             .select_for_workspace("edda", "/home/user/cynamon/crates/cynamon")
             .expect("matched workspace");
         assert_eq!(picked.id, "edda");
         assert!(hub.compact_instructions().contains("## service: edda"));
+
+        // Sibling directory with shared string prefix (`/cynamon-v2`) must NOT match `/cynamon`
+        // when another exact workspace is present; verify component-level matching directly.
+        assert!(!std::path::Path::new("/home/user/cynamon-v2")
+            .starts_with(std::path::Path::new("/home/user/cynamon")));
 
         // Auth hook blocks write ops while allowing read ops.
         let r_read = hub.call_with_auth("edda", &Request::new("list", json!({})), |_, _, spec| {

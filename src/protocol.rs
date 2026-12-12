@@ -451,12 +451,38 @@ pub fn slice_delta_lines(
         };
     }
 
-    let joined = lines[start_idx..].join("\n");
-    if max_bytes == 0 || joined.len() <= max_bytes {
+    let slice = &lines[start_idx..];
+    if max_bytes == 0 {
+        return DeltaSlice {
+            text: slice.join("\n"),
+            next_cursor: end_cursor,
+            truncated: false,
+        };
+    }
+
+    // Walk backwards from the tail so huge histories don't allocate a full joined string
+    // only to discard the prefix.
+    let mut total_bytes = 0usize;
+    let mut keep_from = slice.len();
+    for (idx, line) in slice.iter().enumerate().rev() {
+        let sep = usize::from(keep_from < slice.len());
+        let added = line.len() + sep;
+        if total_bytes + added > max_bytes {
+            keep_from = idx;
+            total_bytes += added;
+            break;
+        }
+        total_bytes += added;
+        keep_from = idx;
+    }
+
+    let truncated = keep_from > 0 || total_bytes > max_bytes;
+    let joined = slice[keep_from..].join("\n");
+    if joined.len() <= max_bytes {
         return DeltaSlice {
             text: joined,
             next_cursor: end_cursor,
-            truncated: false,
+            truncated,
         };
     }
 
