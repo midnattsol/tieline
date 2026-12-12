@@ -4,13 +4,15 @@
 //! generates combined compact LLM instructions, and routes calls through an optional
 //! harness-supplied authorization hook.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use serde_json::json;
 
 use crate::protocol::{ErrorCode, Manifest, OpSpec, Request, Response};
-use crate::transport::{Client, ServiceEndpoint, discover_services, discover_services_in};
+use crate::transport::{Client, ServiceEndpoint, Session, discover_services, discover_services_in};
 
 /// A discovered live `skald` service with its cached `Manifest`.
 #[derive(Debug, Clone)]
@@ -21,11 +23,20 @@ pub struct HubService {
     pub manifest: Manifest,
 }
 
-/// Multi-service `skald` router for harnesses.
-#[derive(Debug)]
+/// Multi-service `skald` router for harnesses with transparent persistent `Session` pooling.
 pub struct Hub {
     services: Vec<HubService>,
+    sessions: Mutex<HashMap<PathBuf, Session>>,
     timeout: Duration,
+}
+
+impl std::fmt::Debug for Hub {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hub")
+            .field("services", &self.services)
+            .field("timeout", &self.timeout)
+            .finish()
+    }
 }
 
 impl Default for Hub {
@@ -38,6 +49,7 @@ impl Hub {
     pub fn new() -> Self {
         Self {
             services: Vec::new(),
+            sessions: Mutex::new(HashMap::new()),
             timeout: Duration::from_secs(30),
         }
     }
@@ -147,20 +159,58 @@ impl Hub {
             return Response::err(ErrorCode::Denied, reason).with_id(req.id);
         }
 
-        let client = Client::new(&svc.endpoint.socket_path).with_timeout(self.timeout);
-        match client.call(req) {
-            Ok(resp) => resp,
+        let path = &svc.endpoint.socket_path;
+        // Reuse a pooled persistent `Session` when available; on broken pipe / restart, reconnect once.
+        let cached = self
+            .sessions
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(path));
+        if let Some(mut session) = cached
+            && let Ok(resp) = session.call(req)
+        {
+            if let Ok(mut map) = self.sessions.lock() {
+                map.insert(path.clone(), session);
+            }
+            return resp;
+        }
+
+        let client = Client::new(path).with_timeout(self.timeout);
+        match client.connect_session() {
+            Ok(mut session) => match session.call(req) {
+                Ok(resp) => {
+                    if let Ok(mut map) = self.sessions.lock() {
+                        map.insert(path.clone(), session);
+                    }
+                    resp
+                }
+                Err(e) => Response::err(ErrorCode::Internal, e.to_string()).with_id(req.id),
+            },
             Err(e) => Response::err(ErrorCode::Internal, e.to_string()).with_id(req.id),
         }
     }
 
-    /// Cancels an in-flight blocking request (`target_id`) on `service`.
+    /// Cancels an in-flight blocking request (`target_id`) on `service` using a fresh connection
+    /// so it never blocks behind a `Session` currently waiting on `target_id`.
     pub fn cancel(&self, service: &str, target_id: u64) -> Response {
-        self.call(service, &Request::cancel(target_id))
+        let Some(svc) = self.find(service) else {
+            return Response::err(
+                ErrorCode::NotFound,
+                format!("skald service '{service}' not found"),
+            );
+        };
+        let client = Client::new(&svc.endpoint.socket_path).with_timeout(self.timeout);
+        match client.cancel(target_id) {
+            Ok(resp) => resp,
+            Err(e) => Response::err(ErrorCode::Internal, e.to_string()),
+        }
     }
 
     fn load_endpoints(&mut self, endpoints: Vec<ServiceEndpoint>) -> usize {
         self.services.clear();
+        if let Ok(mut map) = self.sessions.lock() {
+            map.clear();
+        }
         for endpoint in endpoints {
             if let Some(manifest) = self.fetch_manifest(&endpoint) {
                 let id = endpoint.tool.clone();

@@ -585,7 +585,7 @@ impl Server {
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_bg = Arc::clone(&shutdown);
         let active_clients = Arc::new(AtomicUsize::new(0));
-        let in_flight: Arc<Mutex<HashMap<u64, CancelToken>>> = Arc::new(Mutex::new(HashMap::new()));
+        let in_flight: Arc<InFlightMap> = Arc::new(Mutex::new(HashMap::new()));
         let handler = Arc::new(handler);
         let max_clients = config.max_concurrent_clients.max(1);
         let max_line = config.max_line_bytes.max(1024);
@@ -667,12 +667,37 @@ impl Server {
     }
 }
 
+#[cfg(any(unix, windows))]
+type InFlightMap = Mutex<HashMap<(Option<u32>, u64), Vec<CancelToken>>>;
+
+#[cfg(any(unix, windows))]
+struct CancelGuard<'a> {
+    in_flight: &'a InFlightMap,
+    key: Option<(Option<u32>, u64)>,
+    token: CancelToken,
+}
+
+#[cfg(any(unix, windows))]
+impl Drop for CancelGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(key) = self.key
+            && let Ok(mut map) = self.in_flight.lock()
+            && let Some(list) = map.get_mut(&key)
+        {
+            list.retain(|t| !Arc::ptr_eq(&t.flag, &self.token.flag));
+            if list.is_empty() {
+                map.remove(&key);
+            }
+        }
+    }
+}
+
 #[cfg(unix)]
 fn handle_connection<F>(
     stream: UnixStream,
     peer: PeerCred,
     handler: &F,
-    in_flight: &Mutex<HashMap<u64, CancelToken>>,
+    in_flight: &InFlightMap,
     max_line: usize,
     io_timeout: Duration,
 ) where
@@ -689,29 +714,12 @@ fn handle_connection<F>(
 }
 
 #[cfg(any(unix, windows))]
-struct CancelGuard<'a> {
-    in_flight: &'a Mutex<HashMap<u64, CancelToken>>,
-    id: Option<u64>,
-}
-
-#[cfg(any(unix, windows))]
-impl Drop for CancelGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(id) = self.id
-            && let Ok(mut map) = self.in_flight.lock()
-        {
-            map.remove(&id);
-        }
-    }
-}
-
-#[cfg(any(unix, windows))]
 fn handle_stream_loop<R, F>(
     reader: &mut BufReader<R>,
     events: &EventSender,
     peer: PeerCred,
     handler: &F,
-    in_flight: &Mutex<HashMap<u64, CancelToken>>,
+    in_flight: &InFlightMap,
     max_line: usize,
 ) where
     R: io::Read,
@@ -727,11 +735,15 @@ fn handle_stream_loop<R, F>(
                     Ok(req) if req.op == "cancel" => {
                         let req_id = req.id;
                         let target = req.params.get("target_id").and_then(serde_json::Value::as_u64);
+                        // Scope cancellation strictly to the caller's kernel-verified PID so two
+                        // distinct clients reusing `id: 1` can never cancel each other.
                         let cancelled = target
-                            .and_then(|tid| in_flight.lock().ok()?.get(&tid).cloned())
-                            .map(|tok| {
-                                tok.cancel();
-                                true
+                            .and_then(|tid| in_flight.lock().ok()?.get(&(peer.pid, tid)).cloned())
+                            .map(|tokens| {
+                                for tok in &tokens {
+                                    tok.cancel();
+                                }
+                                !tokens.is_empty()
                             })
                             .unwrap_or(false);
                         Response::ok(serde_json::json!({
@@ -744,14 +756,16 @@ fn handle_stream_loop<R, F>(
                         let req_id = req.id;
                         let token = CancelToken::default();
                         events.set_cancel_token(token.clone());
-                        if let Some(id) = req_id
+                        let key = req_id.map(|id| (peer.pid, id));
+                        if let Some(k) = key
                             && let Ok(mut map) = in_flight.lock()
                         {
-                            map.insert(id, token);
+                            map.entry(k).or_default().push(token.clone());
                         }
                         let _guard = CancelGuard {
                             in_flight,
-                            id: req_id,
+                            key,
+                            token,
                         };
                         handler(req, peer, events).with_id(req_id)
                     }
@@ -822,7 +836,7 @@ mod win_pipe {
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_bg = Arc::clone(&shutdown);
         let active_clients = Arc::new(AtomicUsize::new(0));
-        let in_flight: Arc<Mutex<HashMap<u64, CancelToken>>> = Arc::new(Mutex::new(HashMap::new()));
+        let in_flight: Arc<InFlightMap> = Arc::new(Mutex::new(HashMap::new()));
         let handler = Arc::new(handler);
         let max_clients = config.max_concurrent_clients.max(1);
         let max_line = config.max_line_bytes.max(1024);
