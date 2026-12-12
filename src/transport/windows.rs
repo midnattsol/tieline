@@ -57,7 +57,7 @@ where
     let max_line = config.max_line_bytes.max(1024);
 
     thread::Builder::new()
-        .name("skald-win-accept".to_owned())
+        .name("tieline-win-accept".to_owned())
         .spawn(move || {
             while !shutdown_bg.load(Ordering::Acquire) {
                 let handle = unsafe {
@@ -96,7 +96,7 @@ where
                 let counter = Arc::clone(&active_clients);
                 let reg = Arc::clone(&in_flight);
                 let _ = thread::Builder::new()
-                    .name("skald-win-client".to_owned())
+                    .name("tieline-win-client".to_owned())
                     .spawn(move || {
                         if let Ok(writer) = file.try_clone() {
                             let events = EventSender::new(writer);

@@ -2,7 +2,7 @@
 
 use std::io::{self, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
@@ -12,15 +12,30 @@ use crate::protocol::{Event, Request, Response, StreamFrame};
 use super::framing::{read_bounded_line, write_frame};
 use super::{DEFAULT_MAX_LINE_BYTES, TransportError};
 
-/// Persistent local `skald` session keeping a single IPC stream open across multiple calls
+/// Hard upper bound for total per-call deadline in [`Session::call_with_events`].
+pub const MAX_CALL_TIMEOUT: Duration = Duration::from_secs(600);
+
+pub(crate) enum CallError {
+    BeforeSend(TransportError),
+    AfterSend(TransportError),
+}
+
+type TimeoutSetter = Box<dyn Fn(Option<Duration>) -> io::Result<()> + Send>;
+
+/// Persistent local `tieline` session keeping a single IPC stream open across multiple calls
 /// and asynchronous push [`Event`] frames.
 pub struct Session {
     reader: BufReader<Box<dyn io::Read + Send>>,
     writer: Box<dyn Write + Send>,
     max_line_bytes: usize,
+    io_timeout: Duration,
+    set_read_timeout: Option<TimeoutSetter>,
 }
 
 impl Session {
+    /// Hard upper bound for total per-call deadline in [`Self::call_with_events`].
+    pub const MAX_CALL_TIMEOUT: Duration = MAX_CALL_TIMEOUT;
+
     /// Sends a request without waiting for a response (useful before reading streamed events).
     pub fn send_request(&mut self, req: &Request) -> Result<(), TransportError> {
         write_frame(&mut self.writer, req)
@@ -45,25 +60,138 @@ impl Session {
         }
     }
 
+    /// Sends a request and waits for its matching [`Response`], delivering push [`Event`] frames
+    /// to `on_event` until `max_total_timeout` (clamped to [`Self::MAX_CALL_TIMEOUT`]) elapses.
+    pub fn call_with_events<F>(
+        &mut self,
+        req: &Request,
+        max_total_timeout: Duration,
+        on_event: F,
+    ) -> Result<Response, TransportError>
+    where
+        F: FnMut(Event),
+    {
+        self.call_with_events_classified(req, max_total_timeout, on_event)
+            .map_err(|err| match err {
+                CallError::BeforeSend(e) | CallError::AfterSend(e) => e,
+            })
+    }
+
+    pub(crate) fn call_with_events_classified<F>(
+        &mut self,
+        req: &Request,
+        max_total_timeout: Duration,
+        mut on_event: F,
+    ) -> Result<Response, CallError>
+    where
+        F: FnMut(Event),
+    {
+        let effective_timeout = max_total_timeout.min(MAX_CALL_TIMEOUT);
+        let deadline = Instant::now()
+            .checked_add(effective_timeout)
+            .ok_or_else(|| {
+                CallError::BeforeSend(TransportError::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "call timeout overflows Instant",
+                )))
+            })?;
+
+        if let Err(err) = write_frame(&mut self.writer, req) {
+            return Err(CallError::BeforeSend(err));
+        }
+
+        let res = self.read_response_until_deadline(req.id, deadline, &mut on_event);
+        self.restore_read_timeout();
+        res.map_err(CallError::AfterSend)
+    }
+
+    /// Same as [`Self::call_with_events_classified`], returning `(before_send, TransportError)`
+    /// across the private `transport::client` module boundary.
+    pub(crate) fn call_with_events_split<F>(
+        &mut self,
+        req: &Request,
+        max_total_timeout: Duration,
+        on_event: F,
+    ) -> Result<Response, (bool, TransportError)>
+    where
+        F: FnMut(Event),
+    {
+        self.call_with_events_classified(req, max_total_timeout, on_event)
+            .map_err(|err| match err {
+                CallError::BeforeSend(e) => (true, e),
+                CallError::AfterSend(e) => (false, e),
+            })
+    }
+
     /// Sends a request and waits for its matching [`Response`] (skipping interleaved push events).
     pub fn call(&mut self, req: &Request) -> Result<Response, TransportError> {
-        write_frame(&mut self.writer, req)?;
+        self.call_with_events(req, self.io_timeout, |_| {})
+    }
+
+    fn read_response_until_deadline<F>(
+        &mut self,
+        req_id: Option<u64>,
+        deadline: Instant,
+        on_event: &mut F,
+    ) -> Result<Response, TransportError>
+    where
+        F: FnMut(Event),
+    {
         loop {
-            match self.read_frame()? {
-                Some(StreamFrame::Response(resp)) => return Ok(resp),
-                Some(StreamFrame::Event(_)) => continue,
-                None => {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(TransportError::Io(io::Error::from(
+                    io::ErrorKind::TimedOut,
+                )));
+            }
+            self.apply_read_timeout(Some(remaining.min(self.io_timeout)));
+
+            match self.read_frame() {
+                Ok(Some(StreamFrame::Event(ev))) => on_event(ev),
+                Ok(Some(StreamFrame::Response(resp))) => {
+                    if req_id.is_some() && resp.id != req_id {
+                        return Err(TransportError::Io(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "response id mismatch: expected {:?}, got {:?}",
+                                req_id, resp.id
+                            ),
+                        )));
+                    }
+                    return Ok(resp);
+                }
+                Ok(None) => {
                     return Err(TransportError::Io(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "server closed connection without response",
                     )));
                 }
+                Err(TransportError::Io(e))
+                    if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) =>
+                {
+                    if Instant::now() >= deadline {
+                        return Err(TransportError::Io(io::Error::from(
+                            io::ErrorKind::TimedOut,
+                        )));
+                    }
+                }
+                Err(e) => return Err(e),
             }
         }
     }
+
+    fn apply_read_timeout(&self, timeout: Option<Duration>) {
+        if let Some(ref setter) = self.set_read_timeout {
+            let _ = setter(timeout);
+        }
+    }
+
+    fn restore_read_timeout(&self) {
+        self.apply_read_timeout(Some(self.io_timeout));
+    }
 }
 
-/// Synchronous, zero-runtime `skald` client over a local Unix socket or Windows Named Pipe.
+/// Synchronous, zero-runtime `tieline` client over a local Unix socket or Windows Named Pipe.
 pub struct Client {
     socket_path: PathBuf,
     timeout: Duration,
@@ -98,10 +226,15 @@ impl Client {
         let _ = stream.set_read_timeout(Some(self.timeout));
         let _ = stream.set_write_timeout(Some(self.timeout));
         let writer = stream.try_clone()?;
+        let timeout_stream = stream.try_clone()?;
+        let set_read_timeout: TimeoutSetter =
+            Box::new(move |dur| timeout_stream.set_read_timeout(dur));
         Ok(Session {
             reader: BufReader::new(Box::new(stream)),
             writer: Box::new(writer),
             max_line_bytes: self.max_line_bytes,
+            io_timeout: self.timeout,
+            set_read_timeout: Some(set_read_timeout),
         })
     }
 
@@ -117,6 +250,8 @@ impl Client {
             reader: BufReader::new(Box::new(file)),
             writer: Box::new(writer),
             max_line_bytes: self.max_line_bytes,
+            io_timeout: self.timeout,
+            set_read_timeout: None,
         })
     }
 
@@ -135,5 +270,68 @@ impl Client {
     /// Sends a built-in `"cancel"` request for an in-flight operation `target_id` on the server.
     pub fn cancel(&self, target_id: u64) -> Result<Response, TransportError> {
         self.call(&Request::cancel(target_id))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::protocol::ErrorCode;
+    use serde_json::json;
+
+    fn make_pair_session(server_frames: Vec<String>) -> (Session, std::thread::JoinHandle<()>) {
+        let (client_sock, mut server_sock) = UnixStream::pair().expect("unix pair");
+        let _ = client_sock.set_read_timeout(Some(Duration::from_secs(2)));
+        let writer = client_sock.try_clone().expect("clone writer");
+        let timeout_stream = client_sock.try_clone().expect("clone timeout");
+        let handle = std::thread::spawn(move || {
+            let mut r = BufReader::new(server_sock.try_clone().expect("clone reader"));
+            let _ = read_bounded_line(&mut r, DEFAULT_MAX_LINE_BYTES);
+            for frame in server_frames {
+                let _ = server_sock.write_all(frame.as_bytes());
+                let _ = server_sock.write_all(b"\n");
+                let _ = server_sock.flush();
+            }
+        });
+        let session = Session {
+            reader: BufReader::new(Box::new(client_sock)),
+            writer: Box::new(writer),
+            max_line_bytes: DEFAULT_MAX_LINE_BYTES,
+            io_timeout: Duration::from_secs(2),
+            set_read_timeout: Some(Box::new(move |d| timeout_stream.set_read_timeout(d))),
+        };
+        (session, handle)
+    }
+
+    #[test]
+    fn call_with_events_checks_id_and_zero_timeout_guard() {
+        let ev = serde_json::to_string(&Event::heartbeat("wait", 10)).unwrap();
+        let bad_resp =
+            serde_json::to_string(&Response::ok(json!({ "x": 1 })).with_id(Some(99))).unwrap();
+        let (mut session, handle) = make_pair_session(vec![ev, bad_resp]);
+        let mut seen = Vec::new();
+        let err = session
+            .call_with_events(
+                &Request::new("wait", json!({})).with_id(7),
+                Duration::from_secs(2),
+                |e| seen.push(e.event),
+            )
+            .expect_err("mismatched response id must error");
+        assert_eq!(seen, vec!["heartbeat"]);
+        assert!(err.to_string().contains("response id mismatch"));
+        let _ = handle.join();
+
+        let (mut zero_session, zero_handle) = make_pair_session(vec![]);
+        let err = zero_session
+            .call_with_events(&Request::new("ping", json!({})), Duration::ZERO, |_| {})
+            .expect_err("zero timeout must immediately time out");
+        match err {
+            TransportError::Io(e) => assert_eq!(e.kind(), io::ErrorKind::TimedOut),
+            other => panic!("expected TimedOut, got {other:?}"),
+        }
+        let _ = zero_handle.join();
+
+        let err_resp = Response::err(ErrorCode::Timeout, "server timeout").with_id(Some(1));
+        assert_eq!(err_resp.error.unwrap().code, ErrorCode::Timeout);
     }
 }

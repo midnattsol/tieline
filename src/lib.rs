@@ -1,4 +1,4 @@
-//! # skald-ipc (`skald/1`)
+//! # tieline (`tieline/1`)
 //!
 //! A fast, zero-bloat, capability-scoped local NDJSON IPC protocol for tools and AI agent harnesses.
 //!
@@ -9,7 +9,7 @@
 //! - **Per-resource capability grants** (`ReadOnly` / `ReadWrite`, TTL, constant-time tokens, PID binding).
 //! - **Hardened local transport** (`0700`/`0600` Unix sockets + `SO_PEERCRED` / `getpeereid`,
 //!   and Windows Named Pipes).
-//! - **Multi-service [`Hub`]** router + optional **`mcp-bridge`** feature (`skald_call` meta-tool).
+//! - **Multi-service [`Hub`]** router + optional **`mcp-bridge`** feature (`tieline_read` / `tieline_write`).
 
 pub mod hub;
 #[cfg(feature = "mcp-bridge")]
@@ -19,14 +19,15 @@ pub mod transport;
 
 pub use hub::{Hub, HubService};
 pub use protocol::{
-    CapabilityScope, DeltaSlice, ErrorCode, ErrorInfo, Event, Grant, GrantTable, Manifest, OpSpec,
-    Request, Response, StreamFrame, WaitCondition, slice_delta_lines, unix_now_secs,
+    CapabilityScope, DeltaSlice, ErrorCode, ErrorInfo, Event, Grant, GrantTable, Manifest,
+    OpEffect, OpSpec, Request, Response, StreamFrame, WaitCondition, slice_delta_lines,
+    unix_now_secs,
 };
 #[cfg(unix)]
 pub use transport::verify_peer_credentials;
 pub use transport::{
     CancelToken, Client, DEFAULT_MAX_CONCURRENT_CLIENTS, DEFAULT_MAX_LINE_BYTES, EventSender,
     PeerCred, Server, ServerConfig, ServiceEndpoint, Session, TransportError, discover_services,
-    discover_services_in, read_bounded_line, resolve_socket_path, skald_pipe_path,
-    skald_runtime_dir, write_frame,
+    discover_services_in, read_bounded_line, resolve_socket_path, tieline_pipe_path,
+    tieline_runtime_dir, write_frame,
 };

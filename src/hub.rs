@@ -1,45 +1,54 @@
 //! Multi-service `Hub` / router for AI agent harnesses (e.g. Cynamon).
 //!
-//! Discovers live local `skald` services, caches their `Manifest` (including `workspace`),
+//! Discovers live local `tieline` services, caches their `Manifest` (including `workspace`),
 //! generates combined compact LLM instructions, and routes calls through an optional
 //! harness-supplied authorization hook.
 
 use std::collections::HashMap;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use serde_json::json;
 
-use crate::protocol::{ErrorCode, Manifest, OpSpec, Request, Response};
-use crate::transport::{Client, ServiceEndpoint, Session, discover_services, discover_services_in};
+use crate::protocol::{ErrorCode, Event, Manifest, OpSpec, Request, Response};
+use crate::transport::{
+    Client, ServiceEndpoint, Session, TransportError, discover_services, discover_services_in,
+};
 
-/// A discovered live `skald` service with its cached [`Manifest`].
+/// A discovered live `tieline` service with its cached [`Manifest`].
 #[derive(Debug, Clone)]
 pub struct HubService {
     /// Stable routing key (e.g. `"edda"` when unique, or `"edda@1234"` when multiple instances exist).
     pub id: String,
     /// Discovered local IPC endpoint metadata.
     pub endpoint: ServiceEndpoint,
-    /// Cached `skald/1` manifest returned by `"describe"`.
+    /// Cached `tieline/1` manifest returned by `"describe"`.
     pub manifest: Manifest,
 }
 
-/// Multi-service `skald` router for harnesses with transparent persistent `Session` pooling.
+/// Multi-service `tieline` router for harnesses with transparent persistent `Session` pooling.
 pub struct Hub {
-    services: Vec<HubService>,
-    pinned: Vec<(String, PathBuf)>,
-    discovery_dir: Option<PathBuf>,
+    services: RwLock<Vec<HubService>>,
+    pinned: RwLock<Vec<(String, PathBuf)>>,
+    discovery_dir: RwLock<Option<PathBuf>>,
     sessions: Mutex<HashMap<PathBuf, Session>>,
     timeout: Duration,
 }
 
 impl std::fmt::Debug for Hub {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let services = self.services.read().unwrap_or_else(PoisonError::into_inner);
+        let pinned = self.pinned.read().unwrap_or_else(PoisonError::into_inner);
+        let discovery_dir = self
+            .discovery_dir
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         f.debug_struct("Hub")
-            .field("services", &self.services)
-            .field("pinned", &self.pinned)
-            .field("discovery_dir", &self.discovery_dir)
+            .field("services", &*services)
+            .field("pinned", &*pinned)
+            .field("discovery_dir", &*discovery_dir)
             .field("timeout", &self.timeout)
             .finish()
     }
@@ -55,9 +64,9 @@ impl Hub {
     /// Creates an empty [`Hub`] with a 30s default I/O timeout.
     pub fn new() -> Self {
         Self {
-            services: Vec::new(),
-            pinned: Vec::new(),
-            discovery_dir: None,
+            services: RwLock::new(Vec::new()),
+            pinned: RwLock::new(Vec::new()),
+            discovery_dir: RwLock::new(None),
             sessions: Mutex::new(HashMap::new()),
             timeout: Duration::from_secs(30),
         }
@@ -69,30 +78,49 @@ impl Hub {
         self
     }
 
-    /// Scans the configured discovery directory (or `$XDG_RUNTIME_DIR/skald` by default) plus any
+    /// Returns the configured default per-call IPC timeout.
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// Scans the configured discovery directory (or `$XDG_RUNTIME_DIR/tieline` by default) plus any
     /// sockets registered via `register_socket`, queries `"describe"` on each live service, and
     /// refreshes the cached service table.
-    pub fn refresh(&mut self) -> usize {
-        let endpoints = match &self.discovery_dir {
-            Some(dir) => discover_services_in(dir),
+    pub fn refresh(&self) -> usize {
+        let dir = self
+            .discovery_dir
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let endpoints = match dir {
+            Some(ref d) => discover_services_in(d),
             None => discover_services(),
         };
         self.load_endpoints(endpoints)
     }
 
     /// Scans a specific directory `dir` (and remembers it for subsequent `refresh()` calls).
-    pub fn refresh_in(&mut self, dir: &Path) -> usize {
-        self.discovery_dir = Some(dir.to_path_buf());
+    pub fn refresh_in(&self, dir: &Path) -> usize {
+        {
+            let mut guard = self
+                .discovery_dir
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            *guard = Some(dir.to_path_buf());
+        }
         let endpoints = discover_services_in(dir);
         self.load_endpoints(endpoints)
     }
 
     /// Registers and pins a single known socket path directly (e.g. `$EDDA_SOCKET`) so subsequent
     /// `refresh()` calls preserve it.
-    pub fn register_socket(&mut self, tool: impl Into<String>, socket_path: PathBuf) -> bool {
+    pub fn register_socket(&self, tool: impl Into<String>, socket_path: PathBuf) -> bool {
         let tool = tool.into();
-        if !self.pinned.iter().any(|(_, p)| p == &socket_path) {
-            self.pinned.push((tool.clone(), socket_path.clone()));
+        {
+            let mut pinned = self.pinned.write().unwrap_or_else(PoisonError::into_inner);
+            if !pinned.iter().any(|(_, p)| p == &socket_path) {
+                pinned.push((tool.clone(), socket_path.clone()));
+            }
         }
         let endpoint = ServiceEndpoint {
             tool,
@@ -100,40 +128,55 @@ impl Hub {
             socket_path,
         };
         if let Some(manifest) = self.fetch_manifest(&endpoint) {
+            let mut services = self
+                .services
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
             let id = endpoint.tool.clone();
-            self.services
-                .retain(|s| s.endpoint.socket_path != endpoint.socket_path);
-            self.services.push(HubService {
+            services.retain(|s| s.endpoint.socket_path != endpoint.socket_path);
+            services.push(HubService {
                 id,
                 endpoint,
                 manifest,
             });
-            self.disambiguate_ids();
+            disambiguate_ids(&mut services);
             true
         } else {
             false
         }
     }
 
-    /// Returns the currently cached live services.
-    pub fn services(&self) -> &[HubService] {
-        &self.services
+    /// Returns a snapshot of the currently cached live services.
+    pub fn services(&self) -> Vec<HubService> {
+        self.services
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Finds a service by its exact routing `id` (e.g. `"edda"` or `"edda@1234"`), or by tool name
     /// when unambiguous.
-    pub fn find(&self, service: &str) -> Option<&HubService> {
-        self.services
+    pub fn find(&self, service: &str) -> Option<HubService> {
+        let services = self
+            .services
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        services
             .iter()
             .find(|s| s.id == service)
-            .or_else(|| self.services.iter().find(|s| s.endpoint.tool == service))
+            .or_else(|| services.iter().find(|s| s.endpoint.tool == service))
+            .cloned()
     }
 
     /// Picks the best matching service for `tool` and `workspace` (matching component-aligned
     /// path ancestry first, then falling back to the first instance of `tool`).
-    pub fn select_for_workspace(&self, tool: &str, workspace: &str) -> Option<&HubService> {
+    pub fn select_for_workspace(&self, tool: &str, workspace: &str) -> Option<HubService> {
         let target = Path::new(workspace);
-        self.services
+        let services = self
+            .services
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        services
             .iter()
             .filter(|s| s.endpoint.tool == tool)
             .find(|s| {
@@ -142,16 +185,37 @@ impl Hub {
                     wp == target || wp.starts_with(target) || target.starts_with(wp)
                 })
             })
-            .or_else(|| self.services.iter().find(|s| s.endpoint.tool == tool))
+            .or_else(|| services.iter().find(|s| s.endpoint.tool == tool))
+            .cloned()
+    }
+
+    /// Returns the socket or Named Pipe path for `service`, if currently registered.
+    pub fn socket_for(&self, service: &str) -> Option<PathBuf> {
+        self.find(service).map(|svc| svc.endpoint.socket_path)
+    }
+
+    /// Opens a fresh unpooled [`Session`] directly to `service`.
+    pub fn open_session(&self, service: &str) -> Result<Session, TransportError> {
+        let Some(path) = self.socket_for(service) else {
+            return Err(TransportError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("tieline service '{service}' not found"),
+            )));
+        };
+        Client::new(path).with_timeout(self.timeout).connect_session()
     }
 
     /// Generates combined compact LLM instructions for all discovered services (~70 tokens each).
     pub fn compact_instructions(&self) -> String {
-        if self.services.is_empty() {
-            return "No local skald services discovered yet. Call service=\"hub\", op=\"refresh\" to re-scan once a tool starts.\n".to_owned();
+        let services = self
+            .services
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        if services.is_empty() {
+            return "No local tieline services discovered yet. Call service=\"hub\", op=\"refresh\" to re-scan once a tool starts.\n".to_owned();
         }
         let mut out = String::new();
-        for svc in &self.services {
+        for svc in services.iter() {
             out.push_str(&format!("## service: {}\n", svc.id));
             out.push_str(&svc.manifest.to_compact_text());
         }
@@ -165,50 +229,84 @@ impl Hub {
 
     /// Routes a `Request` to `service`, running `authorize(&service, req, op_spec)` first so the
     /// host harness can enforce its own permission prompts / `GrantTable` before touching the socket.
-    pub fn call_with_auth<F>(&self, service: &str, req: &Request, mut authorize: F) -> Response
+    pub fn call_with_auth<F>(&self, service: &str, req: &Request, authorize: F) -> Response
     where
         F: FnMut(&HubService, &Request, Option<&OpSpec>) -> Result<(), String>,
+    {
+        let timeout = req
+            .timeout_ms
+            .map(Duration::from_millis)
+            .unwrap_or(self.timeout);
+        self.call_with_events(service, req, timeout, authorize, |_| {})
+    }
+
+    /// Routes a `Request` to `service` with authorization, streamed [`Event`] delivery via
+    /// `on_event`, a total deadline `max_total_timeout`, and safe reconnect-on-failure semantics.
+    pub fn call_with_events<A, E>(
+        &self,
+        service: &str,
+        req: &Request,
+        max_total_timeout: Duration,
+        mut authorize: A,
+        mut on_event: E,
+    ) -> Response
+    where
+        A: FnMut(&HubService, &Request, Option<&OpSpec>) -> Result<(), String>,
+        E: FnMut(Event),
     {
         let Some(svc) = self.find(service) else {
             return Response::err(
                 ErrorCode::NotFound,
-                format!("skald service '{service}' not found"),
+                format!("tieline service '{service}' not found"),
             )
             .with_id(req.id);
         };
         let op_spec = svc.manifest.ops.iter().find(|o| o.op == req.op);
-        if let Err(reason) = authorize(svc, req, op_spec) {
+        if let Err(reason) = authorize(&svc, req, op_spec) {
             return Response::err(ErrorCode::Denied, reason).with_id(req.id);
         }
 
+        let retryable = matches!(req.op.as_str(), "describe" | "ping")
+            || op_spec.is_some_and(OpSpec::is_retryable);
         let path = &svc.endpoint.socket_path;
-        // Reuse a pooled persistent `Session` when available; on broken pipe / restart, reconnect once.
+
         let cached = self
             .sessions
             .lock()
-            .ok()
-            .and_then(|mut map| map.remove(path));
-        if let Some(mut session) = cached
-            && let Ok(resp) = session.call(req)
-        {
-            if let Ok(mut map) = self.sessions.lock() {
-                map.insert(path.clone(), session);
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(path);
+        if let Some(mut session) = cached {
+            match session.call_with_events_split(req, max_total_timeout, &mut on_event) {
+                Ok(resp) => {
+                    self.sessions
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(path.clone(), session);
+                    return resp;
+                }
+                Err((true, _)) => {}
+                Err((false, err)) if !retryable => {
+                    return transport_error_response(req.id, &err);
+                }
+                Err((false, _)) => {}
             }
-            return resp;
         }
 
         let client = Client::new(path).with_timeout(self.timeout);
         match client.connect_session() {
-            Ok(mut session) => match session.call(req) {
-                Ok(resp) => {
-                    if let Ok(mut map) = self.sessions.lock() {
-                        map.insert(path.clone(), session);
+            Ok(mut session) => {
+                match session.call_with_events_split(req, max_total_timeout, &mut on_event) {
+                    Ok(resp) => {
+                        self.sessions
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .insert(path.clone(), session);
+                        resp
                     }
-                    resp
+                    Err((_, e)) => transport_error_response(req.id, &e),
                 }
-                Err(e) => Response::err(ErrorCode::Internal, e.to_string()).with_id(req.id),
-            },
-            Err(e) => Response::err(ErrorCode::Internal, e.to_string()).with_id(req.id),
+            }
+            Err(e) => transport_error_response(req.id, &e),
         }
     }
 
@@ -218,42 +316,55 @@ impl Hub {
         let Some(svc) = self.find(service) else {
             return Response::err(
                 ErrorCode::NotFound,
-                format!("skald service '{service}' not found"),
+                format!("tieline service '{service}' not found"),
             );
         };
         let client = Client::new(&svc.endpoint.socket_path).with_timeout(self.timeout);
         match client.cancel(target_id) {
             Ok(resp) => resp,
-            Err(e) => Response::err(ErrorCode::Internal, e.to_string()),
+            Err(e) => transport_error_response(None, &e),
         }
     }
 
-    fn load_endpoints(&mut self, mut endpoints: Vec<ServiceEndpoint>) -> usize {
-        self.services.clear();
-        if let Ok(mut map) = self.sessions.lock() {
-            map.clear();
-        }
-        for (tool, path) in &self.pinned {
-            if !endpoints.iter().any(|e| &e.socket_path == path) {
+    fn load_endpoints(&self, mut endpoints: Vec<ServiceEndpoint>) -> usize {
+        let pinned = self
+            .pinned
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        for (tool, path) in pinned {
+            if !endpoints.iter().any(|e| e.socket_path == path) {
                 endpoints.push(ServiceEndpoint {
-                    tool: tool.clone(),
+                    tool,
                     pid: None,
-                    socket_path: path.clone(),
+                    socket_path: path,
                 });
             }
         }
+
+        let mut next_services = Vec::new();
         for endpoint in endpoints {
             if let Some(manifest) = self.fetch_manifest(&endpoint) {
                 let id = endpoint.tool.clone();
-                self.services.push(HubService {
+                next_services.push(HubService {
                     id,
                     endpoint,
                     manifest,
                 });
             }
         }
-        self.disambiguate_ids();
-        self.services.len()
+        disambiguate_ids(&mut next_services);
+
+        self.sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        let len = next_services.len();
+        *self
+            .services
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = next_services;
+        len
     }
 
     fn fetch_manifest(&self, endpoint: &ServiceEndpoint) -> Option<Manifest> {
@@ -272,21 +383,36 @@ impl Hub {
         }
         serde_json::from_value::<Manifest>(data).ok()
     }
+}
 
-    fn disambiguate_ids(&mut self) {
-        let mut counts = std::collections::HashMap::<String, usize>::new();
-        for s in &self.services {
-            *counts.entry(s.endpoint.tool.clone()).or_insert(0) += 1;
-        }
-        for (idx, s) in self.services.iter_mut().enumerate() {
-            if counts.get(&s.endpoint.tool).copied().unwrap_or(0) > 1 {
-                s.id = match s.endpoint.pid {
-                    Some(pid) => format!("{}@{pid}", s.endpoint.tool),
-                    None => format!("{}#{idx}", s.endpoint.tool),
-                };
-            } else {
-                s.id = s.endpoint.tool.clone();
-            }
+fn disambiguate_ids(services: &mut [HubService]) {
+    let mut counts = HashMap::<String, usize>::new();
+    for s in services.iter() {
+        *counts.entry(s.endpoint.tool.clone()).or_insert(0) += 1;
+    }
+    for (idx, s) in services.iter_mut().enumerate() {
+        if counts.get(&s.endpoint.tool).copied().unwrap_or(0) > 1 {
+            s.id = match s.endpoint.pid {
+                Some(pid) => format!("{}@{pid}", s.endpoint.tool),
+                None => format!("{}#{idx}", s.endpoint.tool),
+            };
+        } else {
+            s.id = s.endpoint.tool.clone();
         }
     }
+}
+
+fn transport_error_response(id: Option<u64>, err: &TransportError) -> Response {
+    let code = match err {
+        TransportError::Io(io_err)
+            if matches!(
+                io_err.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ) =>
+        {
+            ErrorCode::Timeout
+        }
+        _ => ErrorCode::Internal,
+    };
+    Response::err(code, err.to_string()).with_id(id)
 }

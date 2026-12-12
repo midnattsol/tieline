@@ -10,7 +10,7 @@ use std::os::unix::net::UnixStream;
 #[cfg(unix)]
 use super::{PeerCred, TransportError};
 
-/// Discovered live `skald` service endpoint in the standard runtime directory.
+/// Discovered live `tieline` service endpoint in the standard runtime directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceEndpoint {
     /// Tool name parsed from `<tool>-<pid>.sock`.
@@ -68,10 +68,24 @@ pub fn verify_peer_credentials(stream: &UnixStream) -> Result<PeerCred, Transpor
         if rc != 0 {
             return Err(TransportError::Io(io::Error::last_os_error()));
         }
-        PeerCred {
-            uid: euid,
-            pid: None,
-        }
+        #[cfg(target_os = "macos")]
+        let pid = {
+            let mut peer_pid: libc::pid_t = 0;
+            let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+            let pid_rc = unsafe {
+                libc::getsockopt(
+                    stream.as_raw_fd(),
+                    libc::SOL_LOCAL,
+                    libc::LOCAL_PEERPID,
+                    (&raw mut peer_pid).cast::<libc::c_void>(),
+                    &raw mut len,
+                )
+            };
+            (pid_rc == 0 && peer_pid > 0).then_some(peer_pid as u32)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let pid = None;
+        PeerCred { uid: euid, pid }
     };
 
     #[cfg(not(any(
@@ -95,21 +109,21 @@ pub fn verify_peer_credentials(stream: &UnixStream) -> Result<PeerCred, Transpor
     Ok(cred)
 }
 
-/// Standard shared runtime directory for `skald` service discovery (`$XDG_RUNTIME_DIR/skald`).
-pub fn skald_runtime_dir() -> PathBuf {
+/// Standard shared runtime directory for `tieline` service discovery (`$XDG_RUNTIME_DIR/tieline`).
+pub fn tieline_runtime_dir() -> PathBuf {
     if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-        return PathBuf::from(xdg).join("skald");
+        return PathBuf::from(xdg).join("tieline");
     }
     #[cfg(unix)]
     let uid = unsafe { libc::geteuid() };
     #[cfg(not(unix))]
     let uid = 0u32;
-    std::env::temp_dir().join(format!("skald-{uid}"))
+    std::env::temp_dir().join(format!("tieline-{uid}"))
 }
 
-/// Returns the canonical Windows Named Pipe path for a `skald` tool instance.
-pub fn skald_pipe_path(tool: &str, pid: u32) -> PathBuf {
-    PathBuf::from(format!(r"\\.\pipe\skald-{tool}-{pid}"))
+/// Returns the canonical Windows Named Pipe path for a `tieline` tool instance.
+pub fn tieline_pipe_path(tool: &str, pid: u32) -> PathBuf {
+    PathBuf::from(format!(r"\\.\pipe\tieline-{tool}-{pid}"))
 }
 
 /// Resolves a socket path from an environment variable or fallback path.
@@ -120,12 +134,12 @@ pub fn resolve_socket_path(env_var: &str, fallback: Option<PathBuf>) -> Option<P
     fallback
 }
 
-/// Discovers live `skald` services registered in the standard runtime directory.
+/// Discovers live `tieline` services registered in the standard runtime directory.
 pub fn discover_services() -> Vec<ServiceEndpoint> {
-    discover_services_in(&skald_runtime_dir())
+    discover_services_in(&tieline_runtime_dir())
 }
 
-/// Discovers live `skald` services registered inside `dir` (filtering out stale dead sockets).
+/// Discovers live `tieline` services registered inside `dir` (filtering out stale dead sockets).
 pub fn discover_services_in(dir: &Path) -> Vec<ServiceEndpoint> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();

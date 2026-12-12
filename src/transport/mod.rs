@@ -1,4 +1,4 @@
-//! Secure local IPC transport for `skald-ipc` servers and clients.
+//! Secure local IPC transport for `tieline` servers and clients.
 //!
 //! Enforces `0700` socket directories, `0600` socket permissions (fail-closed), kernel-level
 //! peer UID/PID verification (`SO_PEERCRED` / `getpeereid`), bounded NDJSON framing, bounded
@@ -18,8 +18,8 @@ pub use client::{Client, Session};
 #[cfg(unix)]
 pub use discovery::verify_peer_credentials;
 pub use discovery::{
-    ServiceEndpoint, discover_services, discover_services_in, resolve_socket_path, skald_pipe_path,
-    skald_runtime_dir,
+    ServiceEndpoint, discover_services, discover_services_in, resolve_socket_path, tieline_pipe_path,
+    tieline_runtime_dir,
 };
 pub use framing::{read_bounded_line, write_frame};
 pub use server::{CancelToken, EventSender, Server, ServerConfig};
@@ -38,7 +38,7 @@ pub struct PeerCred {
     pub pid: Option<u32>,
 }
 
-/// Errors produced by `skald-ipc` local transport operations.
+/// Errors produced by `tieline` local transport operations.
 #[derive(Debug)]
 pub enum TransportError {
     /// Underlying OS I/O error.

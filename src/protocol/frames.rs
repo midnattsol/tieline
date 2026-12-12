@@ -1,4 +1,4 @@
-//! Wire frames, capability manifests, and structured error types for `skald/1`.
+//! Wire frames, capability manifests, and structured error types for `tieline/1`.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -18,6 +18,21 @@ pub enum WaitCondition {
     },
 }
 
+/// Side-effect classification for a `tieline/1` operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpEffect {
+    /// Pure read / query / wait with no persistent state mutation.
+    #[default]
+    ReadOnly,
+    /// Creates a non-mutating proposal for explicit user approval (safe in Plan mode).
+    Propose,
+    /// Mutates state (edits, triggers, status transitions).
+    Write,
+    /// Irreversible or high-impact mutation (deletes, force actions).
+    Destructive,
+}
+
 /// Compact 1-line operation descriptor (avoids multi-KB JSON Schema bloat in LLM context).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OpSpec {
@@ -29,15 +44,55 @@ pub struct OpSpec {
     pub summary: String,
     /// Whether the operation mutates state or sends input.
     pub requires_write: bool,
+    /// Side-effect classification for policy routing and MCP tool split.
+    #[serde(default)]
+    pub effect: OpEffect,
+    /// Whether retrying this operation after an ambiguous failure is safe.
+    #[serde(default)]
+    pub idempotent: bool,
     /// Optional JSON Schema for MCP/ACP bridges (omitted by [`Manifest::to_compact_text`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub params_schema: Option<Value>,
 }
 
+impl OpSpec {
+    /// Returns the effective side-effect classification, honoring `requires_write` for `0.1.x` manifests.
+    pub const fn effective_effect(&self) -> OpEffect {
+        if self.requires_write && matches!(self.effect, OpEffect::ReadOnly) {
+            OpEffect::Write
+        } else {
+            self.effect
+        }
+    }
+
+    /// Returns `true` if the operation requires write/propose/destructive privileges.
+    pub const fn is_write(&self) -> bool {
+        self.requires_write || !matches!(self.effect, OpEffect::ReadOnly)
+    }
+
+    /// Returns `true` if retrying after a post-send failure is safe (`ReadOnly` or `idempotent`).
+    pub const fn is_retryable(&self) -> bool {
+        matches!(self.effective_effect(), OpEffect::ReadOnly) || self.idempotent
+    }
+
+    /// Sets [`Self::effect`] and synchronizes [`Self::requires_write`].
+    pub fn with_effect(mut self, effect: OpEffect) -> Self {
+        self.effect = effect;
+        self.requires_write = !matches!(effect, OpEffect::ReadOnly);
+        self
+    }
+
+    /// Marks whether this operation is safe to retry on transient post-send failures.
+    pub fn with_idempotent(mut self, idempotent: bool) -> Self {
+        self.idempotent = idempotent;
+        self
+    }
+}
+
 /// Self-describing tool manifest returned by the built-in `"describe"` op.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Manifest {
-    /// Protocol identifier (currently `"skald/1"`).
+    /// Protocol identifier (currently `"tieline/1"`).
     pub protocol: String,
     /// Tool name (e.g. `"edda"`, `"cynamon"`).
     pub tool: String,
@@ -54,10 +109,10 @@ pub struct Manifest {
 }
 
 impl Manifest {
-    /// Creates a new `skald/1` manifest for `tool` and `version`.
+    /// Creates a new `tieline/1` manifest for `tool` and `version`.
     pub fn new(tool: impl Into<String>, version: impl Into<String>, ops: Vec<OpSpec>) -> Self {
         Self {
-            protocol: "skald/1".to_owned(),
+            protocol: "tieline/1".to_owned(),
             tool: tool.into(),
             version: version.into(),
             workspace: None,
@@ -88,7 +143,13 @@ impl Manifest {
             None => format!("{} {} ({})\n", self.tool, self.version, self.protocol),
         };
         for spec in &self.ops {
-            let mode = if spec.requires_write { "rw" } else { "ro" };
+            let mode = if !spec.is_write() {
+                "ro"
+            } else if spec.effective_effect() == OpEffect::Propose {
+                "propose"
+            } else {
+                "rw"
+            };
             out.push_str(&format!("- [{}] {}: {}\n", mode, spec.usage, spec.summary));
         }
         out
@@ -115,6 +176,9 @@ pub struct Request {
     /// Optional ephemeral bearer token for capability grant checks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
+    /// Optional per-request timeout hint in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
 }
 
 impl Request {
@@ -127,6 +191,7 @@ impl Request {
             cursor: None,
             max_bytes: None,
             token: None,
+            timeout_ms: None,
         }
     }
 
@@ -150,6 +215,12 @@ impl Request {
     /// Limits response payload size to `max_bytes`.
     pub fn with_max_bytes(mut self, max_bytes: usize) -> Self {
         self.max_bytes = Some(max_bytes);
+        self
+    }
+
+    /// Sets an optional timeout hint in milliseconds for this request.
+    pub fn with_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.timeout_ms = Some(timeout_ms);
         self
     }
 }
@@ -290,6 +361,35 @@ impl Event {
         self.seq = Some(seq);
         self
     }
+
+    /// Creates a `"heartbeat"` keep-alive event for long-running operations.
+    pub fn heartbeat(phase: impl Into<String>, elapsed_ms: u64) -> Self {
+        Self::new(
+            "heartbeat",
+            serde_json::json!({
+                "phase": phase.into(),
+                "elapsed_ms": elapsed_ms,
+            }),
+        )
+    }
+
+    /// Creates a `"progress"` event reporting incremental progress for a phase.
+    pub fn progress(
+        phase: impl Into<String>,
+        message: impl Into<String>,
+        current: u64,
+        total: u64,
+    ) -> Self {
+        Self::new(
+            "progress",
+            serde_json::json!({
+                "phase": phase.into(),
+                "message": message.into(),
+                "current": current,
+                "total": total,
+            }),
+        )
+    }
 }
 
 /// Either a request-reply [`Response`] or an asynchronous push [`Event`] on a persistent session.
@@ -300,4 +400,75 @@ pub enum StreamFrame {
     Response(Response),
     /// Asynchronous push [`Event`] from the server.
     Event(Event),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn op_spec_effect_helpers_preserve_backwards_compat() {
+        let legacy_rw: OpSpec = serde_json::from_value(serde_json::json!({
+            "op": "send",
+            "usage": "send",
+            "summary": "Legacy write",
+            "requires_write": true
+        }))
+        .expect("deserialize legacy op");
+        assert_eq!(legacy_rw.effective_effect(), OpEffect::Write);
+        assert!(legacy_rw.is_write());
+        assert!(!legacy_rw.is_retryable());
+
+        let propose = OpSpec {
+            op: "proposal.create".to_owned(),
+            usage: "proposal.create".to_owned(),
+            summary: "Create proposal".to_owned(),
+            requires_write: false,
+            effect: OpEffect::ReadOnly,
+            idempotent: false,
+            params_schema: None,
+        }
+        .with_effect(OpEffect::Propose);
+        assert!(propose.requires_write);
+        assert_eq!(propose.effective_effect(), OpEffect::Propose);
+        assert!(propose.is_write());
+        assert!(!propose.is_retryable());
+
+        let idempotent_rw = OpSpec {
+            op: "set".to_owned(),
+            usage: "set".to_owned(),
+            summary: "Idempotent write".to_owned(),
+            requires_write: false,
+            effect: OpEffect::ReadOnly,
+            idempotent: false,
+            params_schema: None,
+        }
+        .with_effect(OpEffect::Write)
+        .with_idempotent(true);
+        assert!(idempotent_rw.is_retryable());
+
+        let m = Manifest::new("cynamon", "0.2.0", vec![legacy_rw, propose]);
+        let txt = m.to_compact_text();
+        assert!(txt.contains("- [rw] send: Legacy write"));
+        assert!(txt.contains("- [propose] proposal.create: Create proposal"));
+    }
+
+    #[test]
+    fn request_timeout_and_event_helpers_serialize_cleanly() {
+        let req = Request::new("review.wait", serde_json::json!({}))
+            .with_id(9)
+            .with_timeout_ms(45_000);
+        let raw = serde_json::to_value(&req).expect("serialize request");
+        assert_eq!(raw["timeout_ms"], 45_000);
+
+        let hb = Event::heartbeat("review.wait", 1_500);
+        assert_eq!(hb.event, "heartbeat");
+        assert_eq!(hb.data["phase"], "review.wait");
+        assert_eq!(hb.data["elapsed_ms"], 1_500);
+
+        let prog = Event::progress("reviewing", "checking diff", 1, 2);
+        assert_eq!(prog.event, "progress");
+        assert_eq!(prog.data["current"], 1);
+        assert_eq!(prog.data["total"], 2);
+    }
 }

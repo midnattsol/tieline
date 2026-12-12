@@ -1,10 +1,10 @@
 [package]
-name = "skald-ipc"
+name = "tieline"
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 readme = "README.md"
-repository = "https://github.com/midnattsol/skald-ipc"
+repository = "https://github.com/midnattsol/tieline"
 description = "Fast, capability-scoped, delta-aware local NDJSON IPC protocol for tools and AI agent harnesses."
 keywords = ["ipc", "mcp", "agent", "unix-socket", "ndjson"]
 categories = ["os::unix-apis", "development-tools"]

@@ -1,12 +1,12 @@
-//! Integration tests for `skald-ipc` (`protocol`, `transport`, `hub`, and `mcp-bridge`).
+//! Integration tests for `tieline` (`protocol`, `transport`, `hub`, and `mcp-bridge`).
 
 use serde_json::json;
-use skald_ipc::{
-    CapabilityScope, ErrorCode, Grant, GrantTable, Manifest, OpSpec, slice_delta_lines,
+use tieline::{
+    CapabilityScope, ErrorCode, Grant, GrantTable, Manifest, OpEffect, OpSpec, slice_delta_lines,
 };
 
 #[cfg(unix)]
-use skald_ipc::{
+use tieline::{
     Client, Event, EventSender, Hub, Request, Response, Server, ServerConfig, StreamFrame,
     discover_services_in,
 };
@@ -86,6 +86,8 @@ fn manifest_compact_text_is_concise_and_omits_schema() {
                 usage: "list".to_owned(),
                 summary: "List tabs and panes".to_owned(),
                 requires_write: false,
+                effect: OpEffect::ReadOnly,
+                idempotent: true,
                 params_schema: Some(json!({ "type": "object", "properties": {} })),
             },
             OpSpec {
@@ -93,13 +95,15 @@ fn manifest_compact_text_is_concise_and_omits_schema() {
                 usage: "send <pane> <text>".to_owned(),
                 summary: "Write text to a shared pane".to_owned(),
                 requires_write: true,
+                effect: OpEffect::Write,
+                idempotent: false,
                 params_schema: None,
             },
         ],
     )
     .with_workspace("/home/user/repo");
     let text = m.to_compact_text();
-    assert!(text.contains("edda 0.1.0 (skald/1) [/home/user/repo]"));
+    assert!(text.contains("edda 0.1.0 (tieline/1) [/home/user/repo]"));
     assert!(text.contains("[ro] list:"));
     assert!(text.contains("[rw] send <pane> <text>:"));
     assert!(!text.contains("properties"));
@@ -110,7 +114,7 @@ fn manifest_compact_text_is_concise_and_omits_schema() {
 fn unix_socket_server_client_roundtrip_and_permissions() {
     use std::os::unix::fs::PermissionsExt;
 
-    let dir = std::env::temp_dir().join(format!("skald-test-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("tieline-test-{}", std::process::id()));
     let sock = dir.join("test.sock");
     let latest = dir.join("latest.sock");
 
@@ -155,7 +159,7 @@ fn unix_socket_server_client_roundtrip_and_permissions() {
 #[cfg(unix)]
 #[test]
 fn persistent_session_peer_cred_and_service_discovery_work() {
-    let dir = std::env::temp_dir().join(format!("skald-disc-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("tieline-disc-{}", std::process::id()));
     let sock = dir.join(format!("edda-{}.sock", std::process::id()));
     let stale = dir.join("dead-999999.sock");
     std::fs::create_dir_all(&dir).unwrap();
@@ -191,7 +195,7 @@ fn persistent_session_peer_cred_and_service_discovery_work() {
 #[cfg(unix)]
 #[test]
 fn streaming_server_pushes_events_to_persistent_session() {
-    let dir = std::env::temp_dir().join(format!("skald-stream-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("tieline-stream-{}", std::process::id()));
     let sock = dir.join("stream.sock");
 
     let server = Server::bind_streaming(ServerConfig::new(&sock), |req, _peer, events| {
@@ -239,7 +243,7 @@ fn streaming_server_pushes_events_to_persistent_session() {
 #[cfg(unix)]
 #[test]
 fn event_sender_marks_closed_when_client_disconnects() {
-    let dir = std::env::temp_dir().join(format!("skald-closed-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("tieline-closed-{}", std::process::id()));
     let sock = dir.join("closed.sock");
     let saved: std::sync::Arc<std::sync::Mutex<Option<EventSender>>> =
         std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -272,7 +276,7 @@ fn event_sender_marks_closed_when_client_disconnects() {
 #[cfg(unix)]
 #[test]
 fn cancel_op_aborts_in_flight_blocking_wait() {
-    let dir = std::env::temp_dir().join(format!("skald-cancel-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("tieline-cancel-{}", std::process::id()));
     let sock = dir.join("cancel.sock");
 
     let server = Server::bind_streaming(ServerConfig::new(&sock), |req, _peer, events| {
@@ -313,7 +317,7 @@ fn cancel_op_aborts_in_flight_blocking_wait() {
 #[cfg(unix)]
 #[test]
 fn hub_discovers_preserves_pinned_selects_workspace_and_enforces_auth_hook() {
-    let dir = std::env::temp_dir().join(format!("skald-hub-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("tieline-hub-{}", std::process::id()));
     let sock = dir.join(format!("edda-{}.sock", std::process::id()));
 
     let manifest = Manifest::new(
@@ -325,6 +329,8 @@ fn hub_discovers_preserves_pinned_selects_workspace_and_enforces_auth_hook() {
                 usage: "list".to_owned(),
                 summary: "List panes".to_owned(),
                 requires_write: false,
+                effect: OpEffect::ReadOnly,
+                idempotent: true,
                 params_schema: None,
             },
             OpSpec {
@@ -332,6 +338,8 @@ fn hub_discovers_preserves_pinned_selects_workspace_and_enforces_auth_hook() {
                 usage: "send <id> <text>".to_owned(),
                 summary: "Send text".to_owned(),
                 requires_write: true,
+                effect: OpEffect::Write,
+                idempotent: false,
                 params_schema: None,
             },
         ],
@@ -347,7 +355,7 @@ fn hub_discovers_preserves_pinned_selects_workspace_and_enforces_auth_hook() {
     })
     .expect("bind");
 
-    let mut hub = Hub::default();
+    let hub = Hub::default();
     assert_eq!(hub.refresh_in(&dir), 1);
     // Calling `refresh()` remembers `dir` and keeps discovered services intact.
     assert_eq!(hub.refresh(), 1);
@@ -358,7 +366,7 @@ fn hub_discovers_preserves_pinned_selects_workspace_and_enforces_auth_hook() {
     assert!(hub.compact_instructions().contains("## service: edda"));
 
     let r_read = hub.call_with_auth("edda", &Request::new("list", json!({})), |_, _, spec| {
-        if spec.is_some_and(|s| s.requires_write) {
+        if spec.is_some_and(OpSpec::is_write) {
             Err("write denied by harness".to_owned())
         } else {
             Ok(())
@@ -367,7 +375,7 @@ fn hub_discovers_preserves_pinned_selects_workspace_and_enforces_auth_hook() {
     assert!(r_read.ok);
 
     let r_write = hub.call_with_auth("edda", &Request::new("send", json!({})), |_, _, spec| {
-        if spec.is_some_and(|s| s.requires_write) {
+        if spec.is_some_and(OpSpec::is_write) {
             Err("write denied by harness".to_owned())
         } else {
             Ok(())
@@ -381,11 +389,27 @@ fn hub_discovers_preserves_pinned_selects_workspace_and_enforces_auth_hook() {
 }
 
 #[cfg(all(unix, feature = "mcp-bridge"))]
-#[test]
-fn mcp_bridge_handles_ping_hub_list_and_skald_call() {
-    use skald_ipc::mcp_bridge;
+fn mcp_text(resp: &serde_json::Value) -> &str {
+    resp["result"]["content"][0]["text"].as_str().unwrap()
+}
 
-    let dir = std::env::temp_dir().join(format!("skald-mcp-{}", std::process::id()));
+#[cfg(all(unix, feature = "mcp-bridge"))]
+fn call_mcp(
+    hub: &Hub,
+    line: &str,
+    config: tieline::mcp_bridge::McpBridgeConfig,
+) -> serde_json::Value {
+    let raw = tieline::mcp_bridge::handle_mcp_line_with_config(hub, line, config, |_, _, _| Ok(()))
+        .unwrap();
+    serde_json::from_str(&raw).unwrap()
+}
+
+#[cfg(all(unix, feature = "mcp-bridge"))]
+#[test]
+fn mcp_bridge_handles_ping_hub_list_and_tieline_read_write() {
+    use tieline::mcp_bridge::McpBridgeConfig;
+
+    let dir = std::env::temp_dir().join(format!("tieline-mcp-{}", std::process::id()));
     let sock = dir.join(format!("edda-{}.sock", std::process::id()));
 
     let manifest = Manifest::new(
@@ -396,6 +420,8 @@ fn mcp_bridge_handles_ping_hub_list_and_skald_call() {
             usage: "list".to_owned(),
             summary: "List panes".to_owned(),
             requires_write: false,
+            effect: OpEffect::ReadOnly,
+            idempotent: true,
             params_schema: None,
         }],
     );
@@ -407,40 +433,26 @@ fn mcp_bridge_handles_ping_hub_list_and_skald_call() {
     })
     .expect("bind");
 
-    let mut hub = Hub::new();
+    let hub = Hub::new();
     assert_eq!(hub.refresh_in(&dir), 1);
+    let cfg = McpBridgeConfig::default();
 
-    let ping_raw = mcp_bridge::handle_mcp_line(
-        &mut hub,
-        r#"{"jsonrpc":"2.0","id":0,"method":"ping"}"#,
-        |_, _, _| Ok(()),
-    )
-    .unwrap();
-    let ping: serde_json::Value = serde_json::from_str(&ping_raw).unwrap();
+    let ping = call_mcp(&hub, r#"{"jsonrpc":"2.0","id":0,"method":"ping"}"#, cfg);
     assert_eq!(ping["result"], json!({}));
 
-    let hub_list_raw = mcp_bridge::handle_mcp_line(
-        &mut hub,
-        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"skald_call","arguments":{"service":"hub","op":"list"}}}"#,
-        |_, _, _| Ok(()),
-    )
-    .unwrap();
-    let hub_list: serde_json::Value = serde_json::from_str(&hub_list_raw).unwrap();
-    assert_eq!(hub_list["result"]["isError"], false);
-    assert!(
-        hub_list["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("edda")
+    let hub_list = call_mcp(
+        &hub,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"tieline_read","arguments":{"service":"hub","op":"list"}}}"#,
+        cfg,
     );
+    assert_eq!(hub_list["result"]["isError"], false);
+    assert!(mcp_text(&hub_list).contains("edda"));
 
-    let init_raw = mcp_bridge::handle_mcp_line(
-        &mut hub,
+    let init = call_mcp(
+        &hub,
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#,
-        |_, _, _| Ok(()),
-    )
-    .unwrap();
-    let init: serde_json::Value = serde_json::from_str(&init_raw).unwrap();
+        cfg,
+    );
     assert!(
         init["result"]["instructions"]
             .as_str()
@@ -448,30 +460,49 @@ fn mcp_bridge_handles_ping_hub_list_and_skald_call() {
             .contains("## service: edda")
     );
 
-    let tools_raw = mcp_bridge::handle_mcp_line(
-        &mut hub,
-        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
-        |_, _, _| Ok(()),
-    )
-    .unwrap();
-    let tools: serde_json::Value = serde_json::from_str(&tools_raw).unwrap();
-    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 1);
-    assert_eq!(tools["result"]["tools"][0]["name"], "skald_call");
+    let tools = call_mcp(&hub, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#, cfg);
+    let tool_arr = tools["result"]["tools"].as_array().unwrap();
+    assert_eq!(tool_arr.len(), 2);
+    assert_eq!(tool_arr[0]["name"], "tieline_read");
+    assert_eq!(tool_arr[0]["annotations"]["readOnlyHint"], true);
+    assert_eq!(tool_arr[1]["name"], "tieline_write");
+    assert_eq!(tool_arr[1]["annotations"]["readOnlyHint"], false);
 
-    let call_raw = mcp_bridge::handle_mcp_line(
-        &mut hub,
-        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"skald_call","arguments":{"service":"edda","op":"list","params":{}}}}"#,
-        |_, _, _| Ok(()),
-    )
-    .unwrap();
-    let call: serde_json::Value = serde_json::from_str(&call_raw).unwrap();
-    assert_eq!(call["result"]["isError"], false);
-    assert!(
-        call["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("42")
+    let call = call_mcp(
+        &hub,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"tieline_read","arguments":{"service":"edda","op":"list","params":{}}}}"#,
+        cfg,
     );
+    assert_eq!(call["result"]["isError"], false);
+    assert!(mcp_text(&call).contains("42"));
+
+    // Legacy `tieline_call` is disabled by default, enabled via `McpBridgeConfig`.
+    let legacy_disabled = call_mcp(
+        &hub,
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"tieline_call","arguments":{"service":"edda","op":"list"}}}"#,
+        cfg,
+    );
+    assert_eq!(legacy_disabled["error"]["code"], -32602);
+
+    let legacy_cfg = McpBridgeConfig {
+        expose_legacy_tieline_call: true,
+    };
+    let legacy_tools = call_mcp(
+        &hub,
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/list"}"#,
+        legacy_cfg,
+    );
+    let legacy_arr = legacy_tools["result"]["tools"].as_array().unwrap();
+    assert_eq!(legacy_arr.len(), 3);
+    assert_eq!(legacy_arr[2]["name"], "tieline_call");
+
+    let legacy_call = call_mcp(
+        &hub,
+        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"tieline_call","arguments":{"service":"edda","op":"list","params":{}}}}"#,
+        legacy_cfg,
+    );
+    assert_eq!(legacy_call["result"]["isError"], false);
+    assert!(mcp_text(&legacy_call).contains("42"));
 
     drop(server);
     let _ = std::fs::remove_dir_all(&dir);

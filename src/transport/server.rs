@@ -1,4 +1,4 @@
-//! Local `skald` NDJSON server, cooperative cancellation, and streaming `EventSender`.
+//! Local `tieline` NDJSON server, cooperative cancellation, and streaming `EventSender`.
 
 use std::collections::HashMap;
 use std::io::{self, BufReader, Write};
@@ -39,7 +39,7 @@ impl CancelToken {
     }
 }
 
-/// Thread-safe handle allowing a streaming `skald` server to push asynchronous [`Event`] frames
+/// Thread-safe handle allowing a streaming `tieline` server to push asynchronous [`Event`] frames
 /// onto a connected client's persistent session and observe disconnect or cancellation.
 #[derive(Clone)]
 pub struct EventSender {
@@ -117,7 +117,7 @@ impl EventSender {
     }
 }
 
-/// Configuration for binding a `skald` local server.
+/// Configuration for binding a `tieline` local server.
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     /// Filesystem path of the Unix socket or Windows Named Pipe.
@@ -151,7 +151,7 @@ impl ServerConfig {
     }
 }
 
-/// Running local `skald` NDJSON server. Cleans up its socket file cleanly on [`Drop`].
+/// Running local `tieline` NDJSON server. Cleans up its socket file cleanly on [`Drop`].
 pub struct Server {
     pub(super) socket_path: PathBuf,
     pub(super) latest_symlink: Option<PathBuf>,
@@ -164,7 +164,7 @@ impl Server {
         &self.socket_path
     }
 
-    /// Binds a local `skald` server with a simple `Request -> Response` handler.
+    /// Binds a local `tieline` server with a simple `Request -> Response` handler.
     pub fn bind<F>(config: ServerConfig, handler: F) -> Result<Self, TransportError>
     where
         F: Fn(Request) -> Response + Send + Sync + 'static,
@@ -172,7 +172,7 @@ impl Server {
         Self::bind_with_peer(config, move |req, _peer| handler(req))
     }
 
-    /// Binds a local `skald` server whose handler also receives kernel-verified [`PeerCred`].
+    /// Binds a local `tieline` server whose handler also receives kernel-verified [`PeerCred`].
     pub fn bind_with_peer<F>(config: ServerConfig, handler: F) -> Result<Self, TransportError>
     where
         F: Fn(Request, PeerCred) -> Response + Send + Sync + 'static,
@@ -180,7 +180,7 @@ impl Server {
         Self::bind_streaming(config, move |req, peer, _events| handler(req, peer))
     }
 
-    /// Binds a local `skald` server whose handler receives an [`EventSender`] for push streaming
+    /// Binds a local `tieline` server whose handler receives an [`EventSender`] for push streaming
     /// and cooperative cancellation.
     #[cfg(unix)]
     pub fn bind_streaming<F>(config: ServerConfig, handler: F) -> Result<Self, TransportError>
@@ -221,7 +221,7 @@ impl Server {
         let io_timeout = config.io_timeout;
 
         thread::Builder::new()
-            .name("skald-accept".to_owned())
+            .name("tieline-accept".to_owned())
             .spawn(move || {
                 // Blocking `accept()` = 0 wakeups / 0% CPU when idle; `Drop` wakes it cleanly.
                 for incoming in listener.incoming() {
@@ -264,7 +264,7 @@ impl Server {
                     let counter = Arc::clone(&active_clients);
                     let reg = Arc::clone(&in_flight);
                     let _ = thread::Builder::new()
-                        .name("skald-client".to_owned())
+                        .name("tieline-client".to_owned())
                         .spawn(move || {
                             handle_connection(stream, peer, h.as_ref(), &reg, max_line, io_timeout);
                             counter.fetch_sub(1, Ordering::AcqRel);
@@ -279,7 +279,7 @@ impl Server {
         })
     }
 
-    /// Binds a Windows Named Pipe `skald` server with streaming and cancellation support.
+    /// Binds a Windows Named Pipe `tieline` server with streaming and cancellation support.
     #[cfg(windows)]
     pub fn bind_streaming<F>(config: ServerConfig, handler: F) -> Result<Self, TransportError>
     where

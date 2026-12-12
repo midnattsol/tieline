@@ -1,15 +1,15 @@
-# skald-ipc (`skald/1`)
+# tieline (`tieline/1`)
 
-[![CI](https://github.com/midnattsol/skald-ipc/actions/workflows/ci.yml/badge.svg)](https://github.com/midnattsol/skald-ipc/actions/workflows/ci.yml)
-[![Crates.io](https://img.shields.io/crates/v/skald-ipc.svg)](https://crates.io/crates/skald-ipc)
-[![Docs.rs](https://docs.rs/skald-ipc/badge.svg)](https://docs.rs/skald-ipc)
+[![CI](https://github.com/midnattsol/tieline/actions/workflows/ci.yml/badge.svg)](https://github.com/midnattsol/tieline/actions/workflows/ci.yml)
+[![Crates.io](https://img.shields.io/crates/v/tieline.svg)](https://crates.io/crates/tieline)
+[![Docs.rs](https://docs.rs/tieline/badge.svg)](https://docs.rs/tieline)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 
 A fast, zero-bloat, capability-scoped local NDJSON IPC protocol for tools and AI agent harnesses (terminals, editors, daemons, dev servers).
 
-## Why `skald/1` instead of MCP for local tools?
+## Why `tieline/1` instead of MCP for local tools?
 
-| Dimension | MCP | `skald/1` |
+| Dimension | MCP | `tieline/1` |
 | :--- | :--- | :--- |
 | **Context cost** | Multi-KB JSON Schema per tool loaded every turn | Compact `describe` manifest (~70 tokens total) |
 | **Output reads** | Often re-sends full history on every poll | Incremental `cursor` deltas + UTF-8 `max_bytes` tail budget |
@@ -21,16 +21,16 @@ A fast, zero-bloat, capability-scoped local NDJSON IPC protocol for tools and AI
 ## Installation
 
 ```bash
-cargo add skald-ipc
+cargo add tieline
 ```
 
-With the optional zero-dependency MCP compatibility bridge (`skald_call` meta-tool):
+With the optional zero-dependency MCP compatibility bridge (`tieline_read` / `tieline_write` meta-tools):
 
 ```bash
-cargo add skald-ipc --features mcp-bridge
+cargo add tieline --features mcp-bridge
 ```
 
-## Wire Format (`skald/1`)
+## Wire Format (`tieline/1`)
 
 Every message is a single UTF-8 JSON line terminated by `\n` (bounded to `256 KiB` by default).
 
@@ -50,17 +50,17 @@ Every message is a single UTF-8 JSON line terminated by `\n` (bounded to `256 Ki
 ```
 
 ### Service Discovery
-Tools register live endpoints under `$XDG_RUNTIME_DIR/skald/<tool>-<pid>.sock` (Linux/macOS) or `\\.\pipe\skald-<tool>-<pid>` (Windows). Any harness calls `skald_ipc::discover_services()` (or uses `Hub::refresh()`) to find live local tools automatically.
+Tools register live endpoints under `$XDG_RUNTIME_DIR/tieline/<tool>-<pid>.sock` (Linux/macOS) or `\\.\pipe\tieline-<tool>-<pid>` (Windows). Any harness calls `tieline::discover_services()` (or uses `Hub::refresh()`) to find live local tools automatically.
 
 ## Quick Examples
 
 ### Server (Rust)
 ```rust
 use serde_json::json;
-use skald_ipc::{ErrorCode, Event, Response, Server, ServerConfig};
+use tieline::{ErrorCode, Event, Response, Server, ServerConfig};
 
 let server = Server::bind_streaming(
-    ServerConfig::new("/tmp/skald-demo.sock"),
+    ServerConfig::new("/tmp/tieline-demo.sock"),
     |req, _peer, events| match req.op.as_str() {
         "ping" => Response::ok(json!({ "pong": true })),
         "watch" => {
@@ -75,9 +75,9 @@ let server = Server::bind_streaming(
 ### Client (Rust)
 ```rust
 use serde_json::json;
-use skald_ipc::{Client, Request};
+use tieline::{Client, Request};
 
-let mut session = Client::new("/tmp/skald-demo.sock").connect_session()?;
+let mut session = Client::new("/tmp/tieline-demo.sock").connect_session()?;
 let resp = session.call(&Request::new("ping", json!({})))?;
 assert!(resp.ok);
 ```
@@ -85,7 +85,7 @@ assert!(resp.ok);
 ### Multi-Service `Hub` (for Agent Harnesses)
 ```rust
 use serde_json::json;
-use skald_ipc::{Hub, Request};
+use tieline::{Hub, Request};
 
 let mut hub = Hub::new();
 hub.refresh();
@@ -101,10 +101,10 @@ assert!(resp.ok);
 ```
 
 ### Optional MCP Bridge (`feature = "mcp-bridge"`)
-Project every discovered `skald/1` service behind a single compact MCP JSON-RPC 2.0 meta-tool (`skald_call`) over stdio—ideal for sandboxed agents that only speak MCP:
+Project every discovered `tieline/1` service behind compact MCP JSON-RPC 2.0 meta-tools (`tieline_read` / `tieline_write`) over stdio—ideal for sandboxed agents that only speak MCP:
 
 ```rust
-use skald_ipc::{Hub, mcp_bridge::run_mcp_stdio};
+use tieline::{Hub, mcp_bridge::run_mcp_stdio};
 
 let mut hub = Hub::new();
 hub.refresh();
@@ -116,7 +116,7 @@ run_mcp_stdio(&mut hub, |_svc, _req, _spec| Ok(()))?;
 import json, socket
 
 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-    s.connect("/run/user/1000/skald/edda-1234.sock")
+    s.connect("/run/user/1000/tieline/edda-1234.sock")
     s.sendall((json.dumps({"op": "list", "params": {}}) + "\n").encode())
     print(json.loads(s.recv(65536).decode()))
 ```
