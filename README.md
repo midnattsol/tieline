@@ -1,4 +1,4 @@
-# skald (`skald/1`)
+# skald-ipc (`skald/1`)
 
 A fast, zero-bloat, capability-scoped local NDJSON protocol for tools and AI agent harnesses (terminals, editors, daemons, dev servers).
 
@@ -40,7 +40,7 @@ Tools register live endpoints under `$XDG_RUNTIME_DIR/skald/<tool>-<pid>.sock` (
 ### Server
 ```rust
 use serde_json::json;
-use skald::{ErrorCode, Event, Response, Server, ServerConfig};
+use skald_ipc::{ErrorCode, Event, Response, Server, ServerConfig};
 
 let server = Server::bind_streaming(
     ServerConfig::new("/tmp/skald-demo.sock"),
@@ -58,7 +58,7 @@ let server = Server::bind_streaming(
 ### Client
 ```rust
 use serde_json::json;
-use skald::{Client, Request};
+use skald_ipc::{Client, Request};
 
 let mut session = Client::new("/tmp/skald-demo.sock").connect_session()?;
 let resp = session.call(&Request::new("ping", json!({})))?;

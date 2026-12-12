@@ -1,9 +1,12 @@
 [package]
-name = "skald"
+name = "skald-ipc"
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-description = "Fast, capability-scoped, delta-aware local NDJSON protocol for tools and AI agent harnesses."
+readme = "README.md"
+description = "Fast, capability-scoped, delta-aware local NDJSON IPC protocol for tools and AI agent harnesses."
+keywords = ["ipc", "mcp", "agent", "unix-socket", "ndjson"]
+categories = ["os::unix-apis", "development-tools"]
 
 [features]
 default = []
