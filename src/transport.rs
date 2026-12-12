@@ -186,16 +186,25 @@ pub fn discover_services_in(dir: &Path) -> Vec<ServiceEndpoint> {
         if stem == "latest" {
             continue;
         }
-        #[cfg(unix)]
-        if UnixStream::connect(&path).is_err() {
-            continue;
-        }
         let (tool, pid) = match stem.rsplit_once('-') {
             Some((t, p)) if !t.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
                 (t.to_owned(), p.parse::<u32>().ok())
             }
             _ => (stem.to_owned(), None),
         };
+        #[cfg(unix)]
+        {
+            if let Some(p) = pid {
+                // Zero-connect kernel PID liveness check avoids waking server accept/worker threads.
+                let alive = unsafe { libc::kill(p as libc::pid_t, 0) } == 0
+                    || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+                if !alive {
+                    continue;
+                }
+            } else if UnixStream::connect(&path).is_err() {
+                continue;
+            }
+        }
         out.push(ServiceEndpoint {
             tool,
             pid,
@@ -272,22 +281,44 @@ pub fn skald_pipe_path(tool: &str, pid: u32) -> PathBuf {
 #[derive(Clone)]
 pub struct EventSender {
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    closed: Arc<AtomicBool>,
 }
 
 impl EventSender {
     fn new<W: Write + Send + 'static>(writer: W) -> Self {
         Self {
             writer: Arc::new(Mutex::new(Box::new(writer))),
+            closed: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Returns `true` once the client session has disconnected or closed.
+    /// Background publisher threads should check this to exit cleanly without leaking.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    fn mark_closed(&self) {
+        self.closed.store(true, Ordering::Release);
     }
 
     /// Pushes a single NDJSON `Event` frame to the connected client.
     pub fn send(&self, event: &Event) -> Result<(), TransportError> {
+        if self.is_closed() {
+            return Err(TransportError::Io(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "client session closed",
+            )));
+        }
         let mut w = self
             .writer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        write_frame(&mut *w, event)
+        let res = write_frame(&mut *w, event);
+        if res.is_err() {
+            self.mark_closed();
+        }
+        res
     }
 
     fn send_response(&self, resp: &Response) -> Result<(), TransportError> {
@@ -295,7 +326,11 @@ impl EventSender {
             .writer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        write_frame(&mut *w, resp)
+        let res = write_frame(&mut *w, resp);
+        if res.is_err() {
+            self.mark_closed();
+        }
+        res
     }
 }
 
@@ -497,7 +532,6 @@ impl Server {
             }
         }
 
-        let _ = listener.set_nonblocking(true);
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_bg = Arc::clone(&shutdown);
         let active_clients = Arc::new(AtomicUsize::new(0));
@@ -509,48 +543,51 @@ impl Server {
         thread::Builder::new()
             .name("skald-accept".to_owned())
             .spawn(move || {
-                while !shutdown_bg.load(Ordering::Acquire) {
-                    match listener.accept() {
-                        Ok((mut stream, _)) => {
-                            let peer = match verify_peer_credentials(&stream) {
-                                Ok(p) => p,
-                                Err(e) => {
-                                    let _ = write_frame(
-                                        &mut stream,
-                                        &Response::err(ErrorCode::Denied, e.to_string()),
-                                    );
-                                    continue;
-                                }
-                            };
-                            let prev = active_clients.fetch_add(1, Ordering::AcqRel);
-                            if prev >= max_clients {
-                                active_clients.fetch_sub(1, Ordering::AcqRel);
-                                let _ = write_frame(
-                                    &mut stream,
-                                    &Response::err(ErrorCode::Busy, "too many concurrent clients"),
-                                );
-                                continue;
-                            }
-                            let h = Arc::clone(&handler);
-                            let counter = Arc::clone(&active_clients);
-                            let _ = thread::Builder::new()
-                                .name("skald-client".to_owned())
-                                .spawn(move || {
-                                    handle_connection(
-                                        stream,
-                                        peer,
-                                        h.as_ref(),
-                                        max_line,
-                                        io_timeout,
-                                    );
-                                    counter.fetch_sub(1, Ordering::AcqRel);
-                                });
-                        }
-                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(15));
-                        }
-                        Err(_) => break,
+                // Blocking `accept()` = 0 wakeups / 0% CPU when idle; `Drop` wakes it via self-connect.
+                for incoming in listener.incoming() {
+                    if shutdown_bg.load(Ordering::Acquire) {
+                        break;
                     }
+                    let mut stream = match incoming {
+                        Ok(s) => s,
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => {
+                            if shutdown_bg.load(Ordering::Acquire) {
+                                break;
+                            }
+                            continue;
+                        }
+                    };
+                    if shutdown_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let peer = match verify_peer_credentials(&stream) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            let _ = write_frame(
+                                &mut stream,
+                                &Response::err(ErrorCode::Denied, e.to_string()),
+                            );
+                            continue;
+                        }
+                    };
+                    let prev = active_clients.fetch_add(1, Ordering::AcqRel);
+                    if prev >= max_clients {
+                        active_clients.fetch_sub(1, Ordering::AcqRel);
+                        let _ = write_frame(
+                            &mut stream,
+                            &Response::err(ErrorCode::Busy, "too many concurrent clients"),
+                        );
+                        continue;
+                    }
+                    let h = Arc::clone(&handler);
+                    let counter = Arc::clone(&active_clients);
+                    let _ = thread::Builder::new()
+                        .name("skald-client".to_owned())
+                        .spawn(move || {
+                            handle_connection(stream, peer, h.as_ref(), max_line, io_timeout);
+                            counter.fetch_sub(1, Ordering::AcqRel);
+                        });
                 }
             })?;
 
@@ -637,6 +674,7 @@ fn handle_stream_loop<R, F>(
             Err(_) => break,
         }
     }
+    events.mark_closed();
 }
 
 #[cfg(windows)]
@@ -753,6 +791,11 @@ mod win_pipe {
 impl Drop for Server {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
+        #[cfg(unix)]
+        {
+            // Wake the blocking `accept()` call cleanly so the accept thread exits immediately.
+            let _ = UnixStream::connect(&self.socket_path);
+        }
         let _ = std::fs::remove_file(&self.socket_path);
         if let Some(ref sym) = self.latest_symlink
             && std::fs::read_link(sym).ok().as_deref() == Some(self.socket_path.as_path())

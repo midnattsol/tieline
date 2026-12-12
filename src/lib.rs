@@ -236,6 +236,40 @@ mod tests {
         };
         assert!(ack.ok);
 
+        drop(session);
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn event_sender_marks_closed_when_client_disconnects() {
+        let dir = std::env::temp_dir().join(format!("skald-closed-{}", std::process::id()));
+        let sock = dir.join("closed.sock");
+        let saved: std::sync::Arc<std::sync::Mutex<Option<EventSender>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let saved_bg = std::sync::Arc::clone(&saved);
+
+        let server = Server::bind_streaming(ServerConfig::new(&sock), move |_req, _peer, events| {
+            *saved_bg.lock().unwrap() = Some(events.clone());
+            Response::ok(json!({ "ok": true }))
+        })
+        .expect("bind");
+
+        let mut session = Client::new(&sock).connect_session().expect("session");
+        assert!(session.call(&Request::new("hi", json!({}))).unwrap().ok);
+        let sender = saved.lock().unwrap().clone().expect("captured sender");
+        assert!(!sender.is_closed());
+
+        drop(session);
+        for _ in 0..40 {
+            if sender.is_closed() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(sender.is_closed());
+
         drop(server);
         let _ = std::fs::remove_dir_all(&dir);
     }
