@@ -7,15 +7,15 @@
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 
-use crate::protocol::{ErrorCode, Request, Response};
+use crate::protocol::{ErrorCode, Event, Request, Response, StreamFrame};
 
 /// Default maximum NDJSON line size (256 KiB).
 pub const DEFAULT_MAX_LINE_BYTES: usize = 256 * 1024;
@@ -262,25 +262,91 @@ pub fn resolve_socket_path(env_var: &str, fallback: Option<PathBuf>) -> Option<P
     fallback
 }
 
-/// Persistent local `skald` session keeping a single Unix socket open across multiple calls.
-#[cfg(unix)]
+/// Returns the canonical Windows Named Pipe path for a `skald` tool instance.
+pub fn skald_pipe_path(tool: &str, pid: u32) -> PathBuf {
+    PathBuf::from(format!(r"\\.\pipe\skald-{tool}-{pid}"))
+}
+
+/// Thread-safe handle allowing a streaming `skald` server to push asynchronous `Event` frames
+/// onto a connected client's persistent `Session`.
+#[derive(Clone)]
+pub struct EventSender {
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+}
+
+impl EventSender {
+    fn new<W: Write + Send + 'static>(writer: W) -> Self {
+        Self {
+            writer: Arc::new(Mutex::new(Box::new(writer))),
+        }
+    }
+
+    /// Pushes a single NDJSON `Event` frame to the connected client.
+    pub fn send(&self, event: &Event) -> Result<(), TransportError> {
+        let mut w = self
+            .writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        write_frame(&mut *w, event)
+    }
+
+    fn send_response(&self, resp: &Response) -> Result<(), TransportError> {
+        let mut w = self
+            .writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        write_frame(&mut *w, resp)
+    }
+}
+
+/// Persistent local `skald` session keeping a single IPC stream open across multiple calls
+/// and asynchronous push `Event` frames (Unix sockets on Linux/macOS, Named Pipes on Windows).
 pub struct Session {
-    reader: BufReader<UnixStream>,
-    writer: UnixStream,
+    reader: BufReader<Box<dyn io::Read + Send>>,
+    writer: Box<dyn Write + Send>,
     max_line_bytes: usize,
 }
 
-#[cfg(unix)]
 impl Session {
+    /// Sends a request without waiting for a response (useful before reading streamed events).
+    pub fn send_request(&mut self, req: &Request) -> Result<(), TransportError> {
+        write_frame(&mut self.writer, req)
+    }
+
+    /// Reads the next NDJSON frame (`Response` or push `Event`) from the session.
+    pub fn read_frame(&mut self) -> Result<Option<StreamFrame>, TransportError> {
+        let Some(line) = read_bounded_line(&mut self.reader, self.max_line_bytes)? else {
+            return Ok(None);
+        };
+        Ok(Some(serde_json::from_str(&line)?))
+    }
+
+    /// Reads the next asynchronous push `Event` from a subscribed session.
+    pub fn read_event(&mut self) -> Result<Option<Event>, TransportError> {
+        loop {
+            match self.read_frame()? {
+                Some(StreamFrame::Event(ev)) => return Ok(Some(ev)),
+                Some(StreamFrame::Response(_)) => continue,
+                None => return Ok(None),
+            }
+        }
+    }
+
+    /// Sends a request and waits for its matching `Response` (skipping any interleaved push events).
     pub fn call(&mut self, req: &Request) -> Result<Response, TransportError> {
         write_frame(&mut self.writer, req)?;
-        let Some(line) = read_bounded_line(&mut self.reader, self.max_line_bytes)? else {
-            return Err(TransportError::Io(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "server closed connection without response",
-            )));
-        };
-        Ok(serde_json::from_str(&line)?)
+        loop {
+            match self.read_frame()? {
+                Some(StreamFrame::Response(resp)) => return Ok(resp),
+                Some(StreamFrame::Event(_)) => continue,
+                None => {
+                    return Err(TransportError::Io(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "server closed connection without response",
+                    )));
+                }
+            }
+        }
     }
 }
 
@@ -316,21 +382,34 @@ impl Client {
         let _ = stream.set_write_timeout(Some(self.timeout));
         let writer = stream.try_clone()?;
         Ok(Session {
-            reader: BufReader::new(stream),
-            writer,
+            reader: BufReader::new(Box::new(stream)),
+            writer: Box::new(writer),
             max_line_bytes: self.max_line_bytes,
         })
     }
 
-    #[cfg(unix)]
+    #[cfg(windows)]
+    pub fn connect_session(&self) -> Result<Session, TransportError> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.socket_path)?;
+        let writer = file.try_clone()?;
+        Ok(Session {
+            reader: BufReader::new(Box::new(file)),
+            writer: Box::new(writer),
+            max_line_bytes: self.max_line_bytes,
+        })
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    pub fn connect_session(&self) -> Result<Session, TransportError> {
+        Err(TransportError::UnsupportedPlatform)
+    }
+
     pub fn call(&self, req: &Request) -> Result<Response, TransportError> {
         let mut session = self.connect_session()?;
         session.call(req)
-    }
-
-    #[cfg(not(unix))]
-    pub fn call(&self, _req: &Request) -> Result<Response, TransportError> {
-        Err(TransportError::UnsupportedPlatform)
     }
 }
 
@@ -380,10 +459,19 @@ impl Server {
         Self::bind_with_peer(config, move |req, _peer| handler(req))
     }
 
-    #[cfg(unix)]
     pub fn bind_with_peer<F>(config: ServerConfig, handler: F) -> Result<Self, TransportError>
     where
         F: Fn(Request, PeerCred) -> Response + Send + Sync + 'static,
+    {
+        Self::bind_streaming(config, move |req, peer, _events| handler(req, peer))
+    }
+
+    /// Binds a `skald` server whose handler receives an `EventSender` capable of pushing
+    /// asynchronous `Event` frames onto subscribed persistent client sessions.
+    #[cfg(unix)]
+    pub fn bind_streaming<F>(config: ServerConfig, handler: F) -> Result<Self, TransportError>
+    where
+        F: Fn(Request, PeerCred, &EventSender) -> Response + Send + Sync + 'static,
     {
         use std::os::unix::fs::PermissionsExt;
 
@@ -473,10 +561,18 @@ impl Server {
         })
     }
 
-    #[cfg(not(unix))]
-    pub fn bind_with_peer<F>(_config: ServerConfig, _handler: F) -> Result<Self, TransportError>
+    #[cfg(windows)]
+    pub fn bind_streaming<F>(config: ServerConfig, handler: F) -> Result<Self, TransportError>
     where
-        F: Fn(Request, PeerCred) -> Response + Send + Sync + 'static,
+        F: Fn(Request, PeerCred, &EventSender) -> Response + Send + Sync + 'static,
+    {
+        win_pipe::bind_named_pipe(config, handler)
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    pub fn bind_streaming<F>(_config: ServerConfig, _handler: F) -> Result<Self, TransportError>
+    where
+        F: Fn(Request, PeerCred, &EventSender) -> Response + Send + Sync + 'static,
     {
         Err(TransportError::UnsupportedPlatform)
     }
@@ -490,16 +586,31 @@ fn handle_connection<F>(
     max_line: usize,
     io_timeout: Duration,
 ) where
-    F: Fn(Request, PeerCred) -> Response,
+    F: Fn(Request, PeerCred, &EventSender) -> Response,
 {
     let _ = stream.set_read_timeout(Some(io_timeout));
     let _ = stream.set_write_timeout(Some(io_timeout));
-    let Ok(mut writer) = stream.try_clone() else {
+    let Ok(writer_stream) = stream.try_clone() else {
         return;
     };
+    let events = EventSender::new(writer_stream);
     let mut reader = BufReader::new(stream);
+    handle_stream_loop(&mut reader, &events, peer, handler, max_line);
+}
+
+#[cfg(any(unix, windows))]
+fn handle_stream_loop<R, F>(
+    reader: &mut BufReader<R>,
+    events: &EventSender,
+    peer: PeerCred,
+    handler: &F,
+    max_line: usize,
+) where
+    R: io::Read,
+    F: Fn(Request, PeerCred, &EventSender) -> Response,
+{
     loop {
-        match read_bounded_line(&mut reader, max_line) {
+        match read_bounded_line(reader, max_line) {
             Ok(Some(line)) => {
                 if line.trim().is_empty() {
                     continue;
@@ -507,27 +618,135 @@ fn handle_connection<F>(
                 let resp = match serde_json::from_str::<Request>(&line) {
                     Ok(req) => {
                         let req_id = req.id;
-                        handler(req, peer).with_id(req_id)
+                        handler(req, peer, events).with_id(req_id)
                     }
                     Err(e) => Response::err(ErrorCode::InvalidRequest, format!("invalid json: {e}")),
                 };
-                if write_frame(&mut writer, &resp).is_err() {
+                if events.send_response(&resp).is_err() {
                     break;
                 }
             }
             Ok(None) => break,
             Err(TransportError::FrameTooLarge(limit)) => {
-                let _ = write_frame(
-                    &mut writer,
-                    &Response::err(
-                        ErrorCode::InvalidRequest,
-                        format!("request exceeds {limit} byte limit"),
-                    ),
-                );
+                let _ = events.send_response(&Response::err(
+                    ErrorCode::InvalidRequest,
+                    format!("request exceeds {limit} byte limit"),
+                ));
                 break;
             }
             Err(_) => break,
         }
+    }
+}
+
+#[cfg(windows)]
+mod win_pipe {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::fs::File;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::FromRawHandle;
+
+    const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
+    const PIPE_TYPE_BYTE: u32 = 0x0000_0000;
+    const PIPE_READMODE_BYTE: u32 = 0x0000_0000;
+    const PIPE_WAIT: u32 = 0x0000_0000;
+    const PIPE_REJECT_REMOTE_CLIENTS: u32 = 0x0000_0008;
+    const PIPE_UNLIMITED_INSTANCES: u32 = 255;
+    const ERROR_PIPE_CONNECTED: i32 = 535;
+    const INVALID_HANDLE_VALUE: *mut std::ffi::c_void = -1isize as *mut std::ffi::c_void;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateNamedPipeW(
+            name: *const u16,
+            open_mode: u32,
+            pipe_mode: u32,
+            max_instances: u32,
+            out_buf: u32,
+            in_buf: u32,
+            default_timeout: u32,
+            security: *mut std::ffi::c_void,
+        ) -> *mut std::ffi::c_void;
+        fn ConnectNamedPipe(
+            pipe: *mut std::ffi::c_void,
+            overlapped: *mut std::ffi::c_void,
+        ) -> i32;
+        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+    }
+
+    pub fn bind_named_pipe<F>(config: ServerConfig, handler: F) -> Result<Server, TransportError>
+    where
+        F: Fn(Request, PeerCred, &EventSender) -> Response + Send + Sync + 'static,
+    {
+        let wide_name: Vec<u16> = OsStr::new(&config.socket_path)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_bg = Arc::clone(&shutdown);
+        let active_clients = Arc::new(AtomicUsize::new(0));
+        let handler = Arc::new(handler);
+        let max_clients = config.max_concurrent_clients.max(1);
+        let max_line = config.max_line_bytes.max(1024);
+
+        thread::Builder::new()
+            .name("skald-win-accept".to_owned())
+            .spawn(move || {
+                while !shutdown_bg.load(Ordering::Acquire) {
+                    let handle = unsafe {
+                        CreateNamedPipeW(
+                            wide_name.as_ptr(),
+                            PIPE_ACCESS_DUPLEX,
+                            PIPE_TYPE_BYTE
+                                | PIPE_READMODE_BYTE
+                                | PIPE_WAIT
+                                | PIPE_REJECT_REMOTE_CLIENTS,
+                            PIPE_UNLIMITED_INSTANCES,
+                            64 * 1024,
+                            64 * 1024,
+                            0,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+                        break;
+                    }
+                    let ok = unsafe { ConnectNamedPipe(handle, std::ptr::null_mut()) } != 0
+                        || io::Error::last_os_error().raw_os_error() == Some(ERROR_PIPE_CONNECTED);
+                    if !ok || shutdown_bg.load(Ordering::Acquire) {
+                        unsafe {
+                            CloseHandle(handle);
+                        }
+                        continue;
+                    }
+                    let file = unsafe { File::from_raw_handle(handle) };
+                    let prev = active_clients.fetch_add(1, Ordering::AcqRel);
+                    if prev >= max_clients {
+                        active_clients.fetch_sub(1, Ordering::AcqRel);
+                        continue;
+                    }
+                    let h = Arc::clone(&handler);
+                    let counter = Arc::clone(&active_clients);
+                    let _ = thread::Builder::new()
+                        .name("skald-win-client".to_owned())
+                        .spawn(move || {
+                            if let Ok(writer) = file.try_clone() {
+                                let events = EventSender::new(writer);
+                                let mut reader = BufReader::new(file);
+                                let peer = PeerCred { uid: 0, pid: None };
+                                handle_stream_loop(&mut reader, &events, peer, h.as_ref(), max_line);
+                            }
+                            counter.fetch_sub(1, Ordering::AcqRel);
+                        });
+                }
+            })?;
+
+        Ok(Server {
+            socket_path: config.socket_path,
+            latest_symlink: None,
+            shutdown,
+        })
     }
 }
 

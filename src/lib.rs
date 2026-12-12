@@ -13,15 +13,16 @@ pub mod protocol;
 pub mod transport;
 
 pub use protocol::{
-    CapabilityScope, DeltaSlice, ErrorCode, ErrorInfo, Grant, GrantTable, Manifest, OpSpec,
-    Request, Response, WaitCondition, slice_delta_lines, unix_now_secs,
+    CapabilityScope, DeltaSlice, ErrorCode, ErrorInfo, Event, Grant, GrantTable, Manifest, OpSpec,
+    Request, Response, StreamFrame, WaitCondition, slice_delta_lines, unix_now_secs,
 };
 #[cfg(unix)]
-pub use transport::{Session, verify_peer_credentials};
+pub use transport::verify_peer_credentials;
 pub use transport::{
-    Client, DEFAULT_MAX_CONCURRENT_CLIENTS, DEFAULT_MAX_LINE_BYTES, PeerCred, Server, ServerConfig,
-    ServiceEndpoint, TransportError, discover_services, discover_services_in, read_bounded_line,
-    resolve_socket_path, skald_runtime_dir, write_frame,
+    Client, DEFAULT_MAX_CONCURRENT_CLIENTS, DEFAULT_MAX_LINE_BYTES, EventSender, PeerCred, Server,
+    ServerConfig, ServiceEndpoint, Session, TransportError, discover_services,
+    discover_services_in, read_bounded_line, resolve_socket_path, skald_pipe_path,
+    skald_runtime_dir, write_frame,
 };
 
 #[cfg(test)]
@@ -40,10 +41,20 @@ mod tests {
             Grant {
                 scope: CapabilityScope::ReadOnly,
                 expires_at_unix: Some(1_000),
+                token: None,
             },
         );
         assert_eq!(table.scope_for_at("pane:1", 999), CapabilityScope::ReadOnly);
         assert_eq!(table.scope_for_at("pane:1", 1_000), CapabilityScope::None);
+
+        table.set(
+            "pane:secret",
+            Grant::permanent(CapabilityScope::ReadWrite).with_token("tok-123"),
+        );
+        assert!(!table.allows_read_with_token("pane:secret", None));
+        assert!(!table.allows_read_with_token("pane:secret", Some("wrong")));
+        assert!(table.allows_read_with_token("pane:secret", Some("tok-123")));
+        assert!(table.allows_write_with_token("pane:secret", Some("tok-123")));
 
         table.set("pane:2", Grant::permanent(CapabilityScope::ReadWrite));
         assert!(table.allows_read("pane:2"));
@@ -177,6 +188,53 @@ mod tests {
         #[cfg(target_os = "linux")]
         assert_eq!(a_data["has_pid"], true);
         assert_eq!(b.data.unwrap()["op"], "two");
+
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn streaming_server_pushes_events_to_persistent_session() {
+        let dir = std::env::temp_dir().join(format!("skald-stream-{}", std::process::id()));
+        let sock = dir.join("stream.sock");
+
+        let server = Server::bind_streaming(ServerConfig::new(&sock), |req, _peer, events| {
+            if req.op == "subscribe" {
+                let _ = events.send(
+                    &Event::new("output", json!({ "line": "step 1" }))
+                        .with_cursor(1)
+                        .with_seq(1),
+                );
+                let _ = events.send(
+                    &Event::new("output", json!({ "line": "step 2" }))
+                        .with_cursor(2)
+                        .with_seq(2),
+                );
+                Response::ok(json!({ "subscribed": true }))
+            } else {
+                Response::err(ErrorCode::NotFound, "unknown")
+            }
+        })
+        .expect("bind streaming");
+
+        let mut session = Client::new(&sock).connect_session().expect("session");
+        session
+            .send_request(&Request::new("subscribe", json!({})))
+            .unwrap();
+
+        let e1 = session.read_event().unwrap().expect("event 1");
+        let e2 = session.read_event().unwrap().expect("event 2");
+        assert_eq!(e1.event, "output");
+        assert_eq!(e1.data["line"], "step 1");
+        assert_eq!(e2.cursor, Some(2));
+        assert_eq!(e2.seq, Some(2));
+
+        let ack = match session.read_frame().unwrap() {
+            Some(StreamFrame::Response(r)) => r,
+            other => panic!("expected final response, got {other:?}"),
+        };
+        assert!(ack.ok);
 
         drop(server);
         let _ = std::fs::remove_dir_all(&dir);

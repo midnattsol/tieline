@@ -175,6 +175,47 @@ impl Response {
     }
 }
 
+/// Push event frame emitted by a server on a subscribed persistent `Session`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Event {
+    pub event: String,
+    #[serde(default)]
+    pub data: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+}
+
+impl Event {
+    pub fn new(event: impl Into<String>, data: Value) -> Self {
+        Self {
+            event: event.into(),
+            data,
+            cursor: None,
+            seq: None,
+        }
+    }
+
+    pub fn with_cursor(mut self, cursor: u64) -> Self {
+        self.cursor = Some(cursor);
+        self
+    }
+
+    pub fn with_seq(mut self, seq: u64) -> Self {
+        self.seq = Some(seq);
+        self
+    }
+}
+
+/// Either a request-reply `Response` or an asynchronous push `Event` on a persistent `Session`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum StreamFrame {
+    Response(Response),
+    Event(Event),
+}
+
 /// Per-resource capability permission level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -196,12 +237,14 @@ impl CapabilityScope {
 }
 
 /// Active capability grant for a resource (e.g. a pane ID, workspace, or DB handle)
-/// with optional Unix-epoch expiration.
+/// with optional Unix-epoch expiration and optional ephemeral bearer token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Grant {
     pub scope: CapabilityScope,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_unix: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
 }
 
 impl Grant {
@@ -209,6 +252,7 @@ impl Grant {
         Self {
             scope,
             expires_at_unix: None,
+            token: None,
         }
     }
 
@@ -216,18 +260,41 @@ impl Grant {
         Self {
             scope,
             expires_at_unix: Some(unix_now_secs().saturating_add(ttl_secs)),
+            token: None,
         }
     }
 
+    /// Binds this grant to an ephemeral session token (validated in constant time).
+    pub fn with_token(mut self, token: impl Into<String>) -> Self {
+        self.token = Some(token.into());
+        self
+    }
+
     pub fn is_active_at(&self, now_unix: u64) -> bool {
-        self.scope != CapabilityScope::None
-            && self
-                .expires_at_unix
-                .is_none_or(|exp| now_unix < exp)
+        self.scope != CapabilityScope::None && self.expires_at_unix.is_none_or(|exp| now_unix < exp)
+    }
+
+    pub fn matches_token(&self, provided: Option<&str>) -> bool {
+        match (&self.token, provided) {
+            (None, _) => true,
+            (Some(expected), Some(actual)) => constant_time_eq(expected.as_bytes(), actual.as_bytes()),
+            (Some(_), None) => false,
+        }
     }
 }
 
-/// Manages per-resource capability grants with automatic expiration checks.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Manages per-resource capability grants with automatic expiration and token validation.
 #[derive(Debug, Default, Clone)]
 pub struct GrantTable {
     grants: HashMap<String, Grant>,
@@ -248,13 +315,26 @@ impl GrantTable {
     }
 
     pub fn scope_for(&self, resource: &str) -> CapabilityScope {
-        self.scope_for_at(resource, unix_now_secs())
+        self.scope_for_at_with_token(resource, unix_now_secs(), None)
     }
 
     pub fn scope_for_at(&self, resource: &str, now_unix: u64) -> CapabilityScope {
+        self.scope_for_at_with_token(resource, now_unix, None)
+    }
+
+    pub fn scope_for_with_token(&self, resource: &str, token: Option<&str>) -> CapabilityScope {
+        self.scope_for_at_with_token(resource, unix_now_secs(), token)
+    }
+
+    pub fn scope_for_at_with_token(
+        &self,
+        resource: &str,
+        now_unix: u64,
+        token: Option<&str>,
+    ) -> CapabilityScope {
         self.grants
             .get(resource)
-            .filter(|g| g.is_active_at(now_unix))
+            .filter(|g| g.is_active_at(now_unix) && g.matches_token(token))
             .map_or(CapabilityScope::None, |g| g.scope)
     }
 
@@ -264,6 +344,14 @@ impl GrantTable {
 
     pub fn allows_write(&self, resource: &str) -> bool {
         self.scope_for(resource).allows_write()
+    }
+
+    pub fn allows_read_with_token(&self, resource: &str, token: Option<&str>) -> bool {
+        self.scope_for_with_token(resource, token).allows_read()
+    }
+
+    pub fn allows_write_with_token(&self, resource: &str, token: Option<&str>) -> bool {
+        self.scope_for_with_token(resource, token).allows_write()
     }
 
     pub fn prune_expired(&mut self) {
