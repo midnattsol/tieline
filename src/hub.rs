@@ -26,6 +26,8 @@ pub struct HubService {
 /// Multi-service `skald` router for harnesses with transparent persistent `Session` pooling.
 pub struct Hub {
     services: Vec<HubService>,
+    pinned: Vec<(String, PathBuf)>,
+    discovery_dir: Option<PathBuf>,
     sessions: Mutex<HashMap<PathBuf, Session>>,
     timeout: Duration,
 }
@@ -34,6 +36,8 @@ impl std::fmt::Debug for Hub {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Hub")
             .field("services", &self.services)
+            .field("pinned", &self.pinned)
+            .field("discovery_dir", &self.discovery_dir)
             .field("timeout", &self.timeout)
             .finish()
     }
@@ -49,6 +53,8 @@ impl Hub {
     pub fn new() -> Self {
         Self {
             services: Vec::new(),
+            pinned: Vec::new(),
+            discovery_dir: None,
             sessions: Mutex::new(HashMap::new()),
             timeout: Duration::from_secs(30),
         }
@@ -59,29 +65,40 @@ impl Hub {
         self
     }
 
-    /// Scans the standard `$XDG_RUNTIME_DIR/skald` directory, queries `"describe"` on each live
-    /// service, and refreshes the cached service table.
+    /// Scans the configured discovery directory (or `$XDG_RUNTIME_DIR/skald` by default) plus any
+    /// sockets registered via `register_socket`, queries `"describe"` on each live service, and
+    /// refreshes the cached service table.
     pub fn refresh(&mut self) -> usize {
-        let endpoints = discover_services();
+        let endpoints = match &self.discovery_dir {
+            Some(dir) => discover_services_in(dir),
+            None => discover_services(),
+        };
         self.load_endpoints(endpoints)
     }
 
-    /// Scans a specific directory `dir` (useful for tests or custom runtime dirs).
+    /// Scans a specific directory `dir` (and remembers it for subsequent `refresh()` calls).
     pub fn refresh_in(&mut self, dir: &Path) -> usize {
+        self.discovery_dir = Some(dir.to_path_buf());
         let endpoints = discover_services_in(dir);
         self.load_endpoints(endpoints)
     }
 
-    /// Registers a single known socket path directly (e.g. `$EDDA_SOCKET`) by querying `"describe"`.
+    /// Registers and pins a single known socket path directly (e.g. `$EDDA_SOCKET`) so subsequent
+    /// `refresh()` calls preserve it.
     pub fn register_socket(&mut self, tool: impl Into<String>, socket_path: PathBuf) -> bool {
+        let tool = tool.into();
+        if !self.pinned.iter().any(|(_, p)| p == &socket_path) {
+            self.pinned.push((tool.clone(), socket_path.clone()));
+        }
         let endpoint = ServiceEndpoint {
-            tool: tool.into(),
+            tool,
             pid: None,
             socket_path,
         };
         if let Some(manifest) = self.fetch_manifest(&endpoint) {
             let id = endpoint.tool.clone();
-            self.services.retain(|s| s.endpoint.socket_path != endpoint.socket_path);
+            self.services
+                .retain(|s| s.endpoint.socket_path != endpoint.socket_path);
             self.services.push(HubService {
                 id,
                 endpoint,
@@ -126,7 +143,7 @@ impl Hub {
     /// Generates combined compact LLM instructions for all discovered services (~70 tokens each).
     pub fn compact_instructions(&self) -> String {
         if self.services.is_empty() {
-            return "No local skald services currently discovered.\n".to_owned();
+            return "No local skald services discovered yet. Call service=\"hub\", op=\"refresh\" to re-scan once a tool starts.\n".to_owned();
         }
         let mut out = String::new();
         for svc in &self.services {
@@ -206,10 +223,19 @@ impl Hub {
         }
     }
 
-    fn load_endpoints(&mut self, endpoints: Vec<ServiceEndpoint>) -> usize {
+    fn load_endpoints(&mut self, mut endpoints: Vec<ServiceEndpoint>) -> usize {
         self.services.clear();
         if let Ok(mut map) = self.sessions.lock() {
             map.clear();
+        }
+        for (tool, path) in &self.pinned {
+            if !endpoints.iter().any(|e| &e.socket_path == path) {
+                endpoints.push(ServiceEndpoint {
+                    tool: tool.clone(),
+                    pid: None,
+                    socket_path: path.clone(),
+                });
+            }
         }
         for endpoint in endpoints {
             if let Some(manifest) = self.fetch_manifest(&endpoint) {

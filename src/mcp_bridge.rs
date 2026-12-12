@@ -64,7 +64,7 @@ where
                 "tools": [
                     {
                         "name": "skald_call",
-                        "description": "Invoke a local skald/1 service op (see server instructions for available services and compact op signatures).",
+                        "description": "Invoke a local skald/1 service op (see instructions for services/ops, or use service='hub', op='list'|'refresh' to discover newly started tools).",
                         "inputSchema": {
                             "type": "object",
                             "required": ["service", "op"],
