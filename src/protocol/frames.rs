@@ -447,7 +447,7 @@ mod tests {
         .with_idempotent(true);
         assert!(idempotent_rw.is_retryable());
 
-        let m = Manifest::new("cynamon", "0.2.0", vec![legacy_rw, propose]);
+        let m = Manifest::new("cynamon", "0.1.0", vec![legacy_rw, propose]);
         let txt = m.to_compact_text();
         assert!(txt.contains("- [rw] send: Legacy write"));
         assert!(txt.contains("- [propose] proposal.create: Create proposal"));

@@ -8,6 +8,7 @@ repository = "https://github.com/midnattsol/tieline"
 description = "Fast, capability-scoped, delta-aware local NDJSON IPC protocol for tools and AI agent harnesses."
 keywords = ["ipc", "mcp", "agent", "unix-socket", "ndjson"]
 categories = ["os::unix-apis", "development-tools"]
+exclude = [".github/"]
 
 [features]
 default = []
