@@ -3,7 +3,7 @@
 | Field | Value |
 | :--- | :--- |
 | **Protocol Identifier** | `tieline/1` |
-| **Document Status** | Draft Standard (Reference Implementation: `tieline` v0.2.1) |
+| **Document Status** | Draft Standard (Reference Implementation: `tieline` v0.2.2) |
 | **Encoding** | UTF-8 Newline-Delimited JSON (NDJSON) |
 | **Transports** | Unix Domain Sockets (`AF_UNIX`, `SOCK_STREAM`), Windows Named Pipes |
 | **Repository** | `https://github.com/midnattsol/tieline` |
