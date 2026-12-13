@@ -51,3 +51,21 @@ pub fn write_frame<W: Write, T: serde::Serialize>(
     writer.flush()?;
     Ok(())
 }
+
+/// Writes a serialized NDJSON frame only if its serialized byte length does not exceed `max_bytes`.
+///
+/// Returns [`TransportError::FrameTooLarge`] without writing partial bytes when the frame is too large.
+pub fn write_bounded_frame<W: Write, T: serde::Serialize>(
+    writer: &mut W,
+    value: &T,
+    max_bytes: usize,
+) -> Result<(), TransportError> {
+    let mut json = serde_json::to_string(value)?;
+    if json.len() > max_bytes {
+        return Err(TransportError::FrameTooLarge(max_bytes));
+    }
+    json.push('\n');
+    writer.write_all(json.as_bytes())?;
+    writer.flush()?;
+    Ok(())
+}

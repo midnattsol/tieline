@@ -218,6 +218,12 @@ impl Request {
         self
     }
 
+    /// Attaches an optional bearer capability token to this request.
+    pub fn with_token(mut self, token: impl Into<String>) -> Self {
+        self.token = Some(token.into());
+        self
+    }
+
     /// Sets an optional timeout hint in milliseconds for this request.
     pub fn with_timeout_ms(mut self, timeout_ms: u64) -> Self {
         self.timeout_ms = Some(timeout_ms);

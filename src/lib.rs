@@ -25,12 +25,14 @@ pub use protocol::{
     OpEffect, OpSpec, Request, Response, StreamFrame, WaitCondition, slice_delta_lines,
     unix_now_secs,
 };
-pub use pubsub::{DEFAULT_MAX_SUBSCRIBERS, EventBus, Subscription, topic_matches};
+pub use pubsub::{
+    DEFAULT_MAX_SUBSCRIBERS, DEFAULT_PUBLISH_TIMEOUT, EventBus, Subscription, topic_matches,
+};
 #[cfg(unix)]
 pub use transport::verify_peer_credentials;
 pub use transport::{
     CancelToken, Client, DEFAULT_MAX_CONCURRENT_CLIENTS, DEFAULT_MAX_LINE_BYTES, EventSender,
     PeerCred, Server, ServerConfig, ServiceEndpoint, Session, TransportError, discover_services,
-    discover_services_in, read_bounded_line, resolve_socket_path, tieline_pipe_path,
-    tieline_runtime_dir, write_frame,
+    discover_services_in, prune_stale_sockets, prune_stale_sockets_in, read_bounded_line,
+    resolve_socket_path, tieline_pipe_path, tieline_runtime_dir, write_bounded_frame, write_frame,
 };

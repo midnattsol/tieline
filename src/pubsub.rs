@@ -6,15 +6,18 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::protocol::Event;
-use crate::transport::EventSender;
+use crate::protocol::{Event, Request};
+use crate::transport::{EventSender, PeerCred};
 
 /// Default upper bound on concurrent active subscriptions per [`EventBus`].
 pub const DEFAULT_MAX_SUBSCRIBERS: usize = 64;
+/// Default per-subscriber write timeout when fanning out events in [`EventBus::publish_event`].
+pub const DEFAULT_PUBLISH_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Metadata describing an active subscription registered on an [`EventBus`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,11 +34,15 @@ struct SubscriberEntry {
     sender: EventSender,
 }
 
+type SubscribeAuthFn = dyn Fn(&Request, PeerCred) -> Result<(), String> + Send + Sync;
+
 struct BusInner {
     next_sub_id: AtomicU64,
     next_seq: AtomicU64,
     max_subscribers: usize,
+    publish_timeout_ms: AtomicU64,
     entries: Mutex<Vec<SubscriberEntry>>,
+    subscribe_auth: Mutex<Option<Arc<SubscribeAuthFn>>>,
 }
 
 /// Thread-safe, cloneable pub-sub fan-out bus for pushing [`Event`] frames to subscribed sessions.
@@ -72,9 +79,67 @@ impl EventBus {
                 next_sub_id: AtomicU64::new(1),
                 next_seq: AtomicU64::new(1),
                 max_subscribers: max_subscribers.max(1),
+                publish_timeout_ms: AtomicU64::new(DEFAULT_PUBLISH_TIMEOUT.as_millis() as u64),
                 entries: Mutex::new(Vec::new()),
+                subscribe_auth: Mutex::new(None),
             }),
         }
+    }
+
+    /// Attaches an optional authorization hook evaluated on every `"subscribe"` request.
+    pub fn with_subscribe_auth<F>(self, auth: F) -> Self
+    where
+        F: Fn(&Request, PeerCred) -> Result<(), String> + Send + Sync + 'static,
+    {
+        self.set_subscribe_auth(auth);
+        self
+    }
+
+    /// Installs or replaces the authorization hook evaluated on every `"subscribe"` request.
+    pub fn set_subscribe_auth<F>(&self, auth: F)
+    where
+        F: Fn(&Request, PeerCred) -> Result<(), String> + Send + Sync + 'static,
+    {
+        *self
+            .inner
+            .subscribe_auth
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(auth));
+    }
+
+    /// Removes any configured `"subscribe"` authorization hook.
+    pub fn clear_subscribe_auth(&self) {
+        *self
+            .inner
+            .subscribe_auth
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    pub(crate) fn authorize_subscribe(&self, req: &Request, peer: PeerCred) -> Result<(), String> {
+        let hook = self
+            .inner
+            .subscribe_auth
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        match hook {
+            Some(auth) => auth(req, peer),
+            None => Ok(()),
+        }
+    }
+
+    /// Overrides the per-subscriber write timeout used during [`Self::publish`] fan-out
+    /// so stalled consumers are pruned quickly instead of blocking healthy subscribers.
+    pub fn with_publish_timeout(self, timeout: Duration) -> Self {
+        let ms = timeout.as_millis().clamp(1, u64::MAX as u128) as u64;
+        self.inner.publish_timeout_ms.store(ms, Ordering::Release);
+        self
+    }
+
+    /// Returns the configured per-subscriber write timeout for [`Self::publish`] fan-out.
+    pub fn publish_timeout(&self) -> Duration {
+        Duration::from_millis(self.inner.publish_timeout_ms.load(Ordering::Acquire))
     }
 
     /// Registers `sender` for `topics` (defaults to `["*"]` when empty).
@@ -198,10 +263,11 @@ impl EventBus {
             unique
         };
 
+        let publish_timeout = self.publish_timeout();
         let mut delivered = 0usize;
         let mut had_failure = false;
         for sender in targets {
-            if sender.send(&event).is_ok() {
+            if sender.send_timeout(&event, publish_timeout).is_ok() {
                 delivered += 1;
             } else {
                 had_failure = true;

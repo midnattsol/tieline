@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::io::{self, BufReader, Write};
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,7 +19,7 @@ use crate::pubsub::EventBus;
 
 #[cfg(unix)]
 use super::discovery::verify_peer_credentials;
-use super::framing::{read_bounded_line, write_frame};
+use super::framing::{read_bounded_line, write_bounded_frame, write_frame};
 use super::{DEFAULT_MAX_CONCURRENT_CLIENTS, DEFAULT_MAX_LINE_BYTES, PeerCred, TransportError};
 
 #[cfg(any(unix, windows))]
@@ -50,20 +50,51 @@ pub struct EventSender {
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     closed: Arc<AtomicBool>,
     active_cancel: Arc<Mutex<CancelToken>>,
+    max_line_bytes: usize,
+    #[cfg(unix)]
+    peer_stream: Option<(Duration, Arc<UnixStream>)>,
 }
 
 impl EventSender {
-    pub(super) fn new<W: Write + Send + 'static>(writer: W) -> Self {
+    #[cfg(windows)]
+    pub(super) fn new<W: Write + Send + 'static>(writer: W, max_line_bytes: usize) -> Self {
         Self {
             writer: Arc::new(Mutex::new(Box::new(writer))),
             closed: Arc::new(AtomicBool::new(false)),
             active_cancel: Arc::new(Mutex::new(CancelToken::default())),
+            max_line_bytes,
         }
+    }
+
+    #[cfg(unix)]
+    pub(super) fn new_unix(
+        writer: UnixStream,
+        io_timeout: Duration,
+        max_line_bytes: usize,
+    ) -> io::Result<Self> {
+        let peer_stream = Arc::new(writer.try_clone()?);
+        Ok(Self {
+            writer: Arc::new(Mutex::new(Box::new(writer))),
+            closed: Arc::new(AtomicBool::new(false)),
+            active_cancel: Arc::new(Mutex::new(CancelToken::default())),
+            max_line_bytes,
+            peer_stream: Some((io_timeout, peer_stream)),
+        })
     }
 
     /// Returns `true` once the client session has disconnected or closed.
     pub fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
+        if self.closed.load(Ordering::Acquire) {
+            return true;
+        }
+        #[cfg(unix)]
+        if let Some((_, ref stream)) = self.peer_stream
+            && is_unix_peer_disconnected(stream)
+        {
+            self.mark_closed();
+            return true;
+        }
+        false
     }
 
     /// Returns `true` if the current in-flight request was cancelled (`op: "cancel"`) or closed.
@@ -95,6 +126,16 @@ impl EventSender {
 
     /// Pushes a single NDJSON [`Event`] frame to the connected client.
     pub fn send(&self, event: &Event) -> Result<(), TransportError> {
+        self.send_inner(event, None)
+    }
+
+    /// Pushes a single NDJSON [`Event`] frame with a bounded write timeout (Unix sockets),
+    /// preventing slow or stalled consumers from blocking fan-out publishers.
+    pub fn send_timeout(&self, event: &Event, timeout: Duration) -> Result<(), TransportError> {
+        self.send_inner(event, Some(timeout))
+    }
+
+    fn send_inner(&self, event: &Event, timeout: Option<Duration>) -> Result<(), TransportError> {
         if self.is_closed() {
             return Err(TransportError::Io(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -105,8 +146,18 @@ impl EventSender {
             .writer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let res = write_frame(&mut *w, event);
-        if res.is_err() {
+        #[cfg(unix)]
+        if let (Some(override_dur), Some((_, stream))) = (timeout, &self.peer_stream) {
+            let _ = stream.set_write_timeout(Some(override_dur));
+        }
+        #[cfg(not(unix))]
+        let _ = timeout;
+        let res = write_bounded_frame(&mut *w, event, self.max_line_bytes);
+        #[cfg(unix)]
+        if let (Some(_), Some((default_dur, stream))) = (timeout, &self.peer_stream) {
+            let _ = stream.set_write_timeout(Some(*default_dur));
+        }
+        if matches!(res, Err(TransportError::Io(_) | TransportError::Serde(_))) {
             self.mark_closed();
         }
         res
@@ -117,7 +168,17 @@ impl EventSender {
             .writer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let res = write_frame(&mut *w, resp);
+        let res = match write_bounded_frame(&mut *w, resp, self.max_line_bytes) {
+            Err(TransportError::FrameTooLarge(limit)) => {
+                let fallback = Response::err(
+                    ErrorCode::Internal,
+                    format!("response exceeds {limit} byte limit"),
+                )
+                .with_id(resp.id);
+                write_frame(&mut *w, &fallback)
+            }
+            other => other,
+        };
         if res.is_err() {
             self.mark_closed();
         }
@@ -210,29 +271,7 @@ impl Server {
     where
         F: Fn(Request, PeerCred, &EventSender) -> Response + Send + Sync + 'static,
     {
-        use std::os::unix::fs::PermissionsExt;
-
-        if let Some(parent) = config.socket_path.parent() {
-            std::fs::create_dir_all(parent)?;
-            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
-        }
-        let _ = std::fs::remove_file(&config.socket_path);
-
-        let listener = UnixListener::bind(&config.socket_path)?;
-        if let Err(e) =
-            std::fs::set_permissions(&config.socket_path, std::fs::Permissions::from_mode(0o600))
-        {
-            let _ = std::fs::remove_file(&config.socket_path);
-            return Err(TransportError::Io(e));
-        }
-
-        if let Some(ref sym) = config.latest_symlink {
-            let tmp = sym.with_extension(format!("tmp.{}", std::process::id()));
-            let _ = std::fs::remove_file(&tmp);
-            if std::os::unix::fs::symlink(&config.socket_path, &tmp).is_ok() {
-                let _ = std::fs::rename(&tmp, sym);
-            }
-        }
+        let listener = bind_unix_listener(&config)?;
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_bg = Arc::clone(&shutdown);
@@ -286,13 +325,14 @@ impl Server {
                         continue;
                     }
                     let h = Arc::clone(&handler);
-                    let counter = Arc::clone(&active_clients);
+                    let slot = ClientSlotGuard::new(Arc::clone(&active_clients));
                     let reg = Arc::clone(&in_flight);
                     let bus_conn = bus_bg.clone();
                     let stop_conn = Arc::clone(&shutdown_bg);
                     let _ = thread::Builder::new()
                         .name("tieline-client".to_owned())
                         .spawn(move || {
+                            let _slot = slot;
                             handle_connection(
                                 stream,
                                 peer,
@@ -303,7 +343,6 @@ impl Server {
                                 max_line,
                                 io_timeout,
                             );
-                            counter.fetch_sub(1, Ordering::AcqRel);
                         });
                 }
             })?;
@@ -341,14 +380,68 @@ impl Drop for Server {
         #[cfg(unix)]
         {
             let _ = UnixStream::connect(&self.socket_path);
+            let _ = std::fs::remove_file(&self.socket_path);
+            if let Some(ref sym) = self.latest_symlink
+                && std::fs::read_link(sym).ok().as_deref() == Some(self.socket_path.as_path())
+            {
+                let _ = std::fs::remove_file(sym);
+            }
         }
-        let _ = std::fs::remove_file(&self.socket_path);
-        if let Some(ref sym) = self.latest_symlink
-            && std::fs::read_link(sym).ok().as_deref() == Some(self.socket_path.as_path())
+        #[cfg(windows)]
         {
-            let _ = std::fs::remove_file(sym);
+            // Connect once to unblock a pending `ConnectNamedPipe` call in the accept loop.
+            let _ = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&self.socket_path);
         }
     }
+}
+
+#[cfg(any(unix, windows))]
+pub(super) struct ClientSlotGuard(Arc<AtomicUsize>);
+
+#[cfg(any(unix, windows))]
+impl ClientSlotGuard {
+    pub(super) fn new(counter: Arc<AtomicUsize>) -> Self {
+        Self(counter)
+    }
+}
+
+#[cfg(any(unix, windows))]
+impl Drop for ClientSlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[cfg(any(unix, windows))]
+struct SessionCleanupGuard<'a> {
+    events: &'a EventSender,
+    event_bus: Option<&'a EventBus>,
+}
+
+#[cfg(any(unix, windows))]
+impl Drop for SessionCleanupGuard<'_> {
+    fn drop(&mut self) {
+        self.events.mark_closed();
+        if let Some(bus) = self.event_bus {
+            bus.unsubscribe_sender(self.events);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn is_unix_peer_disconnected(stream: &UnixStream) -> bool {
+    use std::os::unix::io::AsRawFd;
+
+    let mut pfd = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: 0,
+        revents: 0,
+    };
+    let rc = unsafe { libc::poll(&raw mut pfd, 1, 0) };
+    rc > 0 && (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
 }
 
 #[cfg(any(unix, windows))]
@@ -374,6 +467,48 @@ impl Drop for CancelGuard<'_> {
 }
 
 #[cfg(unix)]
+fn bind_unix_listener(config: &ServerConfig) -> Result<UnixListener, TransportError> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    if let Some(parent) = config.socket_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let existed = parent.exists();
+        std::fs::create_dir_all(parent)?;
+        let should_chmod = if !existed {
+            true
+        } else if let Ok(meta) = std::fs::metadata(parent) {
+            let euid = unsafe { libc::geteuid() };
+            // Avoid tightening shared/sticky directories like `/tmp` or dirs owned by another user.
+            meta.uid() == euid && (meta.mode() & 0o1000) == 0
+        } else {
+            false
+        };
+        if should_chmod {
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    let _ = std::fs::remove_file(&config.socket_path);
+
+    let listener = UnixListener::bind(&config.socket_path)?;
+    if let Err(e) =
+        std::fs::set_permissions(&config.socket_path, std::fs::Permissions::from_mode(0o600))
+    {
+        let _ = std::fs::remove_file(&config.socket_path);
+        return Err(TransportError::Io(e));
+    }
+
+    if let Some(ref sym) = config.latest_symlink {
+        let tmp = sym.with_extension(format!("tmp.{}", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        if std::os::unix::fs::symlink(&config.socket_path, &tmp).is_ok() {
+            let _ = std::fs::rename(&tmp, sym);
+        }
+    }
+    Ok(listener)
+}
+
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 fn handle_connection<F>(
     stream: UnixStream,
@@ -392,7 +527,9 @@ fn handle_connection<F>(
     let Ok(writer_stream) = stream.try_clone() else {
         return;
     };
-    let events = EventSender::new(writer_stream);
+    let Ok(events) = EventSender::new_unix(writer_stream, io_timeout, max_line) else {
+        return;
+    };
     let mut reader = BufReader::new(stream);
     handle_stream_loop(
         &mut reader,
@@ -431,11 +568,15 @@ fn handle_cancel_request(req: &Request, peer: PeerCred, in_flight: &InFlightMap)
 #[cfg(any(unix, windows))]
 fn handle_pubsub_request(
     req: &Request,
+    peer: PeerCred,
     events: &EventSender,
     bus: &EventBus,
 ) -> Option<Response> {
     match req.op.as_str() {
         "subscribe" => {
+            if let Err(reason) = bus.authorize_subscribe(req, peer) {
+                return Some(Response::err(ErrorCode::Denied, reason).with_id(req.id));
+            }
             let topics: Vec<String> = req
                 .params
                 .get("topics")
@@ -486,6 +627,7 @@ pub(super) fn handle_stream_loop<R, F>(
     R: io::Read,
     F: Fn(Request, PeerCred, &EventSender) -> Response,
 {
+    let _cleanup = SessionCleanupGuard { events, event_bus };
     loop {
         match read_bounded_line(reader, max_line) {
             Ok(Some(line)) => {
@@ -496,7 +638,7 @@ pub(super) fn handle_stream_loop<R, F>(
                     Ok(req) if req.op == "cancel" => handle_cancel_request(&req, peer, in_flight),
                     Ok(req) => {
                         if let Some(resp) =
-                            event_bus.and_then(|bus| handle_pubsub_request(&req, events, bus))
+                            event_bus.and_then(|bus| handle_pubsub_request(&req, peer, events, bus))
                         {
                             resp
                         } else {
@@ -514,7 +656,13 @@ pub(super) fn handle_stream_loop<R, F>(
                                 key,
                                 token,
                             };
-                            handler(req, peer, events).with_id(req_id)
+                            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                handler(req, peer, events)
+                            })) {
+                                Ok(r) => r.with_id(req_id),
+                                Err(_) => Response::err(ErrorCode::Internal, "handler panicked")
+                                    .with_id(req_id),
+                            }
                         }
                     }
                     Err(e) => {
@@ -545,9 +693,5 @@ pub(super) fn handle_stream_loop<R, F>(
             }
             Err(_) => break,
         }
-    }
-    events.mark_closed();
-    if let Some(bus) = event_bus {
-        bus.unsubscribe_sender(events);
     }
 }

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use tieline::{
     Client, ErrorCode, Event, Hub, Manifest, OpEffect, OpSpec, Request, Response, Server,
-    ServerConfig, TransportError, read_bounded_line, write_frame,
+    ServerConfig, TransportError, prune_stale_sockets_in, read_bounded_line, write_frame,
 };
 
 static DIR_SEQ: AtomicUsize = AtomicUsize::new(1);
@@ -359,4 +359,146 @@ fn session_call_with_events_streams_enforces_deadline_and_validates_id() {
         TransportError::Io(ref e) if e.kind() == io::ErrorKind::InvalidData
     ));
     let _ = h.join();
+}
+
+#[test]
+fn handler_panic_returns_internal_error_and_releases_client_slot() {
+    let dir = TestDir::new("tieline-panic");
+    let sock = dir.path().join("panic.sock");
+    let mut cfg = ServerConfig::new(&sock);
+    cfg.max_concurrent_clients = 1;
+
+    let server = Server::bind(cfg, |req| match req.op.as_str() {
+        "boom" => panic!("intentional handler panic"),
+        "ping" => Response::ok(json!({ "pong": true })),
+        _ => Response::err(ErrorCode::NotFound, "unknown"),
+    })
+    .expect("bind");
+
+    let mut session = Client::new(&sock).connect_session().expect("connect");
+    let boom = session
+        .call(&Request::new("boom", json!({})).with_id(5))
+        .expect("panic must return structured error");
+    assert!(!boom.ok);
+    assert_eq!(boom.id, Some(5));
+    assert_eq!(boom.error.unwrap().code, ErrorCode::Internal);
+
+    // Same session still works after panic.
+    let ok = session
+        .call(&Request::new("ping", json!({})).with_id(6))
+        .expect("follow-up ping");
+    assert!(ok.ok);
+    drop(session);
+
+    // Client slot must be released so a new client can connect (max_concurrent_clients = 1).
+    let mut connected = false;
+    for _ in 0..40 {
+        if let Ok(r) = Client::new(&sock).call(&Request::new("ping", json!({})))
+            && r.ok
+        {
+            connected = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(connected, "client slot must not leak after handler panic");
+    drop(server);
+}
+
+#[test]
+fn event_sender_detects_peer_disconnect_without_heartbeats() {
+    let dir = TestDir::new("tieline-poll-hup");
+    let sock = dir.path().join("hup.sock");
+    let detected = Arc::new(AtomicBool::new(false));
+    let detected_bg = Arc::clone(&detected);
+
+    let server = Server::bind_streaming(ServerConfig::new(&sock), move |req, _peer, events| {
+        if req.op == "silent_wait" {
+            for _ in 0..100 {
+                if events.is_cancelled() {
+                    detected_bg.store(true, Ordering::Release);
+                    return Response::err(ErrorCode::Cancelled, "peer disconnected");
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Response::ok(json!({ "timed_out": true }))
+        } else {
+            Response::ok(json!({}))
+        }
+    })
+    .expect("bind");
+
+    let mut session = Client::new(&sock).connect_session().expect("connect");
+    session
+        .send_request(&Request::new("silent_wait", json!({})).with_id(1))
+        .expect("send request");
+    thread::sleep(Duration::from_millis(30));
+    // Drop client abruptly without sending `cancel` and without server emitting heartbeats.
+    drop(session);
+
+    for _ in 0..50 {
+        if detected.load(Ordering::Acquire) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        detected.load(Ordering::Acquire),
+        "silent handler must detect peer disconnect via poll"
+    );
+    drop(server);
+}
+
+#[test]
+fn oversized_response_returns_internal_error_and_keeps_session_alive() {
+    let dir = TestDir::new("tieline-resp-limit");
+    let sock = dir.path().join("limit.sock");
+    let mut cfg = ServerConfig::new(&sock);
+    cfg.max_line_bytes = 2048;
+
+    let server = Server::bind(cfg, |req| match req.op.as_str() {
+        "huge" => Response::ok(json!({ "blob": "a".repeat(4096) })),
+        "ping" => Response::ok(json!({ "pong": true })),
+        _ => Response::err(ErrorCode::NotFound, "unknown"),
+    })
+    .expect("bind");
+
+    let mut session = Client::new(&sock)
+        .with_max_line_bytes(2048)
+        .connect_session()
+        .expect("connect");
+    let err_resp = session
+        .call(&Request::new("huge", json!({})).with_id(10))
+        .expect("oversized response must degrade to Internal error");
+    assert!(!err_resp.ok);
+    assert_eq!(err_resp.id, Some(10));
+    let info = err_resp.error.expect("error info");
+    assert_eq!(info.code, ErrorCode::Internal);
+    assert!(info.message.contains("2048"));
+
+    let ok = session
+        .call(&Request::new("ping", json!({})).with_id(11))
+        .expect("session must stay alive after oversized response");
+    assert!(ok.ok);
+    drop(server);
+}
+
+#[test]
+fn prune_stale_sockets_removes_dead_pid_sockets_only() {
+    let dir = TestDir::new("tieline-prune");
+    let dead_sock = dir.path().join("dead-999999.sock");
+    let live_sock = dir.path().join(format!("live-{}.sock", std::process::id()));
+    let regular_file = dir.path().join("not-a-sock-999999.sock");
+
+    // Create a real Unix socket for the dead PID, then drop the listener leaving the stale file.
+    let dead_listener = UnixListener::bind(&dead_sock).expect("bind dead sock");
+    drop(dead_listener);
+    let _live_listener = UnixListener::bind(&live_sock).expect("bind live sock");
+    std::fs::write(&regular_file, b"regular").expect("write regular file");
+
+    let pruned = prune_stale_sockets_in(dir.path());
+    assert_eq!(pruned, 1);
+    assert!(!dead_sock.exists(), "dead-PID socket must be pruned");
+    assert!(live_sock.exists(), "live-PID socket must remain");
+    assert!(regular_file.exists(), "regular file must not be deleted");
 }

@@ -156,6 +156,29 @@ fn unix_socket_server_client_roundtrip_and_permissions() {
 
 #[cfg(unix)]
 #[test]
+fn bind_directly_in_shared_temp_dir_does_not_fail_parent_chmod() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sock = std::env::temp_dir().join(format!("tieline-direct-{}.sock", std::process::id()));
+    let server = Server::bind(ServerConfig::new(&sock), |_req| {
+        Response::ok(json!({ "ok": true }))
+    })
+    .expect("bind directly in temp dir");
+
+    let mode = std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+
+    let resp = Client::new(&sock)
+        .call(&Request::new("ping", json!({})))
+        .expect("call");
+    assert!(resp.ok);
+
+    drop(server);
+    assert!(!sock.exists());
+}
+
+#[cfg(unix)]
+#[test]
 fn persistent_session_peer_cred_and_service_discovery_work() {
     let dir = std::env::temp_dir().join(format!("tieline-disc-{}", std::process::id()));
     let sock = dir.join(format!("edda-{}.sock", std::process::id()));
@@ -507,5 +530,143 @@ fn mcp_bridge_handles_ping_hub_list_and_tieline_read_write() {
     assert!(mcp_text(&legacy_call).contains("42"));
 
     drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn grant_table_named_grants_isolate_concurrent_sessions_on_same_resource() {
+    let mut table = GrantTable::default();
+    assert!(table.is_empty());
+
+    table.insert_grant(
+        "sess-plan",
+        "ws:/repo",
+        Grant::with_ttl_secs(CapabilityScope::ReadOnly, 60).with_token("tok-ro"),
+    );
+    table.insert_grant(
+        "sess-auto",
+        "ws:/repo",
+        Grant::with_ttl_secs(CapabilityScope::ReadWrite, 60).with_token("tok-rw"),
+    );
+    assert_eq!(table.len(), 2);
+
+    let now = tieline::unix_now_secs();
+    assert_eq!(
+        table.scope_for_full("ws:/repo", now, None, None),
+        CapabilityScope::None
+    );
+    assert_eq!(
+        table.scope_for_full("ws:/repo", now, Some("tok-ro"), None),
+        CapabilityScope::ReadOnly
+    );
+    assert_eq!(
+        table.scope_for_full("ws:/repo", now, Some("tok-rw"), None),
+        CapabilityScope::ReadWrite
+    );
+    assert_eq!(
+        table.max_scope_for_caller(now, Some("tok-ro"), None),
+        CapabilityScope::ReadOnly
+    );
+    assert_eq!(
+        table.max_scope_for_caller(now, Some("tok-rw"), None),
+        CapabilityScope::ReadWrite
+    );
+
+    assert!(table.revoke_grant("sess-auto"));
+    assert_eq!(table.len(), 1);
+    assert_eq!(
+        table.scope_for_full("ws:/repo", now, Some("tok-rw"), None),
+        CapabilityScope::None
+    );
+    assert_eq!(
+        table.scope_for_full("ws:/repo", now, Some("tok-ro"), None),
+        CapabilityScope::ReadOnly
+    );
+
+    table.insert_grant(
+        "sess-expired",
+        "ws:/repo",
+        Grant {
+            scope: CapabilityScope::ReadWrite,
+            expires_at_unix: Some(1),
+            token: Some("tok-old".to_owned()),
+            allowed_pid: None,
+        },
+    );
+    table.prune_expired();
+    assert_eq!(table.len(), 1);
+}
+
+#[cfg(all(unix, feature = "mcp-bridge"))]
+#[test]
+fn hub_socket_tokens_inject_into_mcp_bridge_without_leaking_across_sockets() {
+    use tieline::mcp_bridge::McpBridgeConfig;
+
+    let dir = std::env::temp_dir().join(format!("tieline-hub-tok-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let sock_a = dir.join("svc-a.sock");
+    let sock_b = dir.join("svc-b.sock");
+
+    let m_a = Manifest::new(
+        "a",
+        "0.2.1",
+        vec![OpSpec {
+            op: "read".to_owned(),
+            usage: "read".to_owned(),
+            summary: "Read data".to_owned(),
+            requires_write: false,
+            effect: OpEffect::ReadOnly,
+            idempotent: true,
+            params_schema: None,
+        }],
+    );
+    let srv_a = Server::bind(ServerConfig::new(&sock_a), move |req| {
+        if req.token.as_deref() != Some("secret-a") {
+            return Response::err(ErrorCode::Denied, "missing or invalid token");
+        }
+        match req.op.as_str() {
+            "describe" => Response::ok(json!({ "manifest": m_a })),
+            "read" => Response::ok(json!({ "ok": true })),
+            _ => Response::err(ErrorCode::NotFound, "unknown"),
+        }
+    })
+    .expect("bind svc a");
+
+    let m_b = Manifest::new("b", "0.2.1", Vec::new());
+    let srv_b = Server::bind(ServerConfig::new(&sock_b), move |req| {
+        match req.op.as_str() {
+            "describe" => Response::ok(json!({ "manifest": m_b })),
+            "echo" => Response::ok(json!({ "token": req.token })),
+            _ => Response::err(ErrorCode::NotFound, "unknown"),
+        }
+    })
+    .expect("bind svc b");
+
+    let hub = Hub::new();
+    assert!(hub.register_socket_with_token("a", sock_a.clone(), "secret-a"));
+    assert!(hub.register_socket("b", sock_b.clone()));
+
+    let call_a = call_mcp(
+        &hub,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tieline_read","arguments":{"service":"a","op":"read","params":{}}}}"#,
+        McpBridgeConfig::default(),
+    );
+    assert_eq!(call_a["result"]["isError"], false);
+
+    let call_b = hub.call("b", &Request::new("echo", json!({})));
+    assert!(call_b.ok);
+    assert!(call_b.data.unwrap()["token"].is_null());
+
+    let explicit_wrong = hub.call("a", &Request::new("read", json!({})).with_token("wrong"));
+    assert!(!explicit_wrong.ok);
+    assert_eq!(explicit_wrong.error.unwrap().code, ErrorCode::Denied);
+
+    assert!(hub.clear_socket_token(&sock_a));
+    let after_clear = hub.call("a", &Request::new("read", json!({})));
+    assert!(!after_clear.ok);
+    assert_eq!(after_clear.error.unwrap().code, ErrorCode::Denied);
+
+    drop(srv_a);
+    drop(srv_b);
     let _ = std::fs::remove_dir_all(&dir);
 }

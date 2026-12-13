@@ -75,7 +75,22 @@ impl Session {
     ///
     /// Returns the assigned `subscription_id` on success.
     pub fn subscribe(&mut self, topics: &[&str]) -> Result<u64, TransportError> {
-        let req = Request::new("subscribe", serde_json::json!({ "topics": topics }));
+        self.subscribe_with_token(topics, None)
+    }
+
+    /// Subscribes this persistent session to `topics`, attaching an optional bearer `token` to
+    /// the built-in `"subscribe"` request.
+    ///
+    /// Returns the assigned `subscription_id` on success.
+    pub fn subscribe_with_token(
+        &mut self,
+        topics: &[&str],
+        token: Option<&str>,
+    ) -> Result<u64, TransportError> {
+        let mut req = Request::new("subscribe", serde_json::json!({ "topics": topics }));
+        if let Some(tok) = token {
+            req = req.with_token(tok);
+        }
         let resp = self.call(&req)?;
         if !resp.ok {
             let msg = resp
@@ -271,6 +286,12 @@ impl Client {
     /// Overrides the per-call read/write timeout.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Overrides the maximum NDJSON line length accepted from the server (minimum 1024 bytes).
+    pub fn with_max_line_bytes(mut self, max_line_bytes: usize) -> Self {
+        self.max_line_bytes = max_line_bytes.max(1024);
         self
     }
 

@@ -12,7 +12,9 @@ use std::thread;
 
 use crate::protocol::{Request, Response};
 
-use super::server::{EventSender, InFlightMap, Server, ServerConfig, handle_stream_loop};
+use super::server::{
+    ClientSlotGuard, EventSender, InFlightMap, Server, ServerConfig, handle_stream_loop,
+};
 use super::{PeerCred, TransportError};
 
 const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
@@ -95,15 +97,16 @@ where
                     continue;
                 }
                 let h = Arc::clone(&handler);
-                let counter = Arc::clone(&active_clients);
+                let slot = ClientSlotGuard::new(Arc::clone(&active_clients));
                 let reg = Arc::clone(&in_flight);
                 let bus_conn = bus_bg.clone();
                 let stop_conn = Arc::clone(&shutdown_bg);
                 let _ = thread::Builder::new()
                     .name("tieline-win-client".to_owned())
                     .spawn(move || {
+                        let _slot = slot;
                         if let Ok(writer) = file.try_clone() {
-                            let events = EventSender::new(writer);
+                            let events = EventSender::new(writer, max_line);
                             let mut reader = BufReader::new(file);
                             let peer = PeerCred { uid: 0, pid: None };
                             handle_stream_loop(
@@ -117,7 +120,6 @@ where
                                 max_line,
                             );
                         }
-                        counter.fetch_sub(1, Ordering::AcqRel);
                     });
             }
         })?;

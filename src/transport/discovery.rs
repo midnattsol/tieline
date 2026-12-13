@@ -184,3 +184,61 @@ pub fn discover_services_in(dir: &Path) -> Vec<ServiceEndpoint> {
     out.sort_by(|a, b| a.tool.cmp(&b.tool).then(a.pid.cmp(&b.pid)));
     out
 }
+
+/// Removes stale `<tool>-<pid>.sock` files from the standard runtime directory when their
+/// owning PID no longer exists (`ESRCH`). Returns the number of removed sockets.
+pub fn prune_stale_sockets() -> usize {
+    prune_stale_sockets_in(&tieline_runtime_dir())
+}
+
+/// Removes stale `<tool>-<pid>.sock` files inside `dir` when the kernel confirms the PID no
+/// longer exists (`ESRCH`), the entry is a Unix socket, and it belongs to the current user.
+///
+/// Returns the number of removed socket files.
+pub fn prune_stale_sockets_in(dir: &Path) -> usize {
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        0
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return 0;
+        };
+        let euid = unsafe { libc::geteuid() };
+        let mut pruned = 0usize;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some(stem) = name.strip_suffix(".sock") else {
+                continue;
+            };
+            let Some((_, p)) = stem.rsplit_once('-') else {
+                continue;
+            };
+            if p.is_empty() || !p.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(pid) = p.parse::<u32>() else {
+                continue;
+            };
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.file_type().is_socket() || meta.uid() != euid {
+                continue;
+            }
+            let dead = unsafe { libc::kill(pid as libc::pid_t, 0) } != 0
+                && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+            if dead && std::fs::remove_file(&path).is_ok() {
+                pruned += 1;
+            }
+        }
+        pruned
+    }
+}

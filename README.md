@@ -60,7 +60,7 @@ use serde_json::json;
 use tieline::{ErrorCode, Event, Response, Server, ServerConfig};
 
 let server = Server::bind_streaming(
-    ServerConfig::new("/tmp/tieline-demo.sock"),
+    ServerConfig::new("/tmp/tieline-demo/demo.sock"),
     |req, _peer, events| match req.op.as_str() {
         "ping" => Response::ok(json!({ "pong": true })),
         "watch" => {
@@ -77,7 +77,7 @@ let server = Server::bind_streaming(
 use serde_json::json;
 use tieline::{Client, Request};
 
-let mut session = Client::new("/tmp/tieline-demo.sock").connect_session()?;
+let mut session = Client::new("/tmp/tieline-demo/demo.sock").connect_session()?;
 let resp = session.call(&Request::new("ping", json!({})))?;
 assert!(resp.ok);
 ```

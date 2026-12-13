@@ -18,10 +18,10 @@ pub use client::{Client, Session};
 #[cfg(unix)]
 pub use discovery::verify_peer_credentials;
 pub use discovery::{
-    ServiceEndpoint, discover_services, discover_services_in, resolve_socket_path,
-    tieline_pipe_path, tieline_runtime_dir,
+    ServiceEndpoint, discover_services, discover_services_in, prune_stale_sockets,
+    prune_stale_sockets_in, resolve_socket_path, tieline_pipe_path, tieline_runtime_dir,
 };
-pub use framing::{read_bounded_line, write_frame};
+pub use framing::{read_bounded_line, write_bounded_frame, write_frame};
 pub use server::{CancelToken, EventSender, Server, ServerConfig};
 
 /// Default maximum NDJSON line size (256 KiB).

@@ -4,6 +4,7 @@
 //! generates combined compact LLM instructions, and routes calls through an optional
 //! harness-supplied authorization hook.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -14,7 +15,8 @@ use serde_json::json;
 
 use crate::protocol::{ErrorCode, Event, Manifest, OpSpec, Request, Response};
 use crate::transport::{
-    Client, ServiceEndpoint, Session, TransportError, discover_services, discover_services_in,
+    Client, DEFAULT_MAX_LINE_BYTES, ServiceEndpoint, Session, TransportError, discover_services,
+    discover_services_in,
 };
 
 /// A discovered live `tieline` service with its cached [`Manifest`].
@@ -32,9 +34,11 @@ pub struct HubService {
 pub struct Hub {
     services: RwLock<Vec<HubService>>,
     pinned: RwLock<Vec<(String, PathBuf)>>,
+    socket_tokens: RwLock<HashMap<PathBuf, String>>,
     discovery_dir: RwLock<Option<PathBuf>>,
     sessions: Mutex<HashMap<PathBuf, Session>>,
     timeout: Duration,
+    max_line_bytes: usize,
 }
 
 impl std::fmt::Debug for Hub {
@@ -66,15 +70,23 @@ impl Hub {
         Self {
             services: RwLock::new(Vec::new()),
             pinned: RwLock::new(Vec::new()),
+            socket_tokens: RwLock::new(HashMap::new()),
             discovery_dir: RwLock::new(None),
             sessions: Mutex::new(HashMap::new()),
             timeout: Duration::from_secs(30),
+            max_line_bytes: DEFAULT_MAX_LINE_BYTES,
         }
     }
 
     /// Overrides the per-call IPC timeout.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Overrides the maximum NDJSON line length accepted by pooled and fresh sessions (minimum 1024 bytes).
+    pub fn with_max_line_bytes(mut self, max_line_bytes: usize) -> Self {
+        self.max_line_bytes = max_line_bytes.max(1024);
         self
     }
 
@@ -146,6 +158,63 @@ impl Hub {
         }
     }
 
+    /// Binds a default bearer token strictly to `socket_path` (or removes it when empty).
+    pub fn set_socket_token(&self, socket_path: PathBuf, token: impl Into<String>) {
+        let token = token.into();
+        let mut tokens = self
+            .socket_tokens
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if token.is_empty() {
+            tokens.remove(&socket_path);
+        } else {
+            tokens.insert(socket_path, token);
+        }
+    }
+
+    /// Removes any default bearer token bound to `socket_path`, returning `true` if one existed.
+    pub fn clear_socket_token(&self, socket_path: &Path) -> bool {
+        self.socket_tokens
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(socket_path)
+            .is_some()
+    }
+
+    /// Binds `token` to `socket_path` and registers the socket, preserving both across
+    /// [`Self::refresh`].
+    pub fn register_socket_with_token(
+        &self,
+        tool: impl Into<String>,
+        socket_path: PathBuf,
+        token: impl Into<String>,
+    ) -> bool {
+        self.set_socket_token(socket_path.clone(), token);
+        self.register_socket(tool, socket_path)
+    }
+
+    fn socket_token(&self, socket_path: &Path) -> Option<String> {
+        self.socket_tokens
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(socket_path)
+            .cloned()
+    }
+
+    fn apply_socket_token<'a>(&self, socket_path: &Path, req: &'a Request) -> Cow<'a, Request> {
+        if req.token.is_some() {
+            return Cow::Borrowed(req);
+        }
+        match self.socket_token(socket_path) {
+            Some(tok) => {
+                let mut owned = req.clone();
+                owned.token = Some(tok);
+                Cow::Owned(owned)
+            }
+            None => Cow::Borrowed(req),
+        }
+    }
+
     /// Returns a snapshot of the currently cached live services.
     pub fn services(&self) -> Vec<HubService> {
         self.services
@@ -198,6 +267,7 @@ impl Hub {
         };
         Client::new(path)
             .with_timeout(self.timeout)
+            .with_max_line_bytes(self.max_line_bytes)
             .connect_session()
     }
 
@@ -210,8 +280,18 @@ impl Hub {
         service: &str,
         topics: &[&str],
     ) -> Result<(Session, u64), TransportError> {
-        let mut session = self.open_session(service)?;
-        let sub_id = session.subscribe(topics)?;
+        let Some(path) = self.socket_for(service) else {
+            return Err(TransportError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("tieline service '{service}' not found"),
+            )));
+        };
+        let mut session = Client::new(&path)
+            .with_timeout(self.timeout)
+            .with_max_line_bytes(self.max_line_bytes)
+            .connect_session()?;
+        let token = self.socket_token(&path);
+        let sub_id = session.subscribe_with_token(topics, token.as_deref())?;
         Ok((session, sub_id))
     }
 
@@ -269,13 +349,14 @@ impl Hub {
             .with_id(req.id);
         };
         let op_spec = svc.manifest.ops.iter().find(|o| o.op == req.op);
-        if let Err(reason) = authorize(&svc, req, op_spec) {
+        let path = &svc.endpoint.socket_path;
+        let effective_req = self.apply_socket_token(path, req);
+        if let Err(reason) = authorize(&svc, effective_req.as_ref(), op_spec) {
             return Response::err(ErrorCode::Denied, reason).with_id(req.id);
         }
 
         let retryable = matches!(req.op.as_str(), "describe" | "ping")
             || op_spec.is_some_and(OpSpec::is_retryable);
-        let path = &svc.endpoint.socket_path;
 
         let cached = self
             .sessions
@@ -283,7 +364,11 @@ impl Hub {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(path);
         if let Some(mut session) = cached {
-            match session.call_with_events_split(req, max_total_timeout, &mut on_event) {
+            match session.call_with_events_split(
+                effective_req.as_ref(),
+                max_total_timeout,
+                &mut on_event,
+            ) {
                 Ok(resp) => {
                     self.sessions
                         .lock()
@@ -299,10 +384,16 @@ impl Hub {
             }
         }
 
-        let client = Client::new(path).with_timeout(self.timeout);
+        let client = Client::new(path)
+            .with_timeout(self.timeout)
+            .with_max_line_bytes(self.max_line_bytes);
         match client.connect_session() {
             Ok(mut session) => {
-                match session.call_with_events_split(req, max_total_timeout, &mut on_event) {
+                match session.call_with_events_split(
+                    effective_req.as_ref(),
+                    max_total_timeout,
+                    &mut on_event,
+                ) {
                     Ok(resp) => {
                         self.sessions
                             .lock()
@@ -326,7 +417,9 @@ impl Hub {
                 format!("tieline service '{service}' not found"),
             );
         };
-        let client = Client::new(&svc.endpoint.socket_path).with_timeout(self.timeout);
+        let client = Client::new(&svc.endpoint.socket_path)
+            .with_timeout(self.timeout)
+            .with_max_line_bytes(self.max_line_bytes);
         match client.cancel(target_id) {
             Ok(resp) => resp,
             Err(e) => transport_error_response(None, &e),
@@ -376,8 +469,13 @@ impl Hub {
 
     fn fetch_manifest(&self, endpoint: &ServiceEndpoint) -> Option<Manifest> {
         let client = Client::new(&endpoint.socket_path)
-            .with_timeout(self.timeout.min(Duration::from_secs(2)));
-        let resp = client.call(&Request::new("describe", json!({}))).ok()?;
+            .with_timeout(self.timeout.min(Duration::from_secs(2)))
+            .with_max_line_bytes(self.max_line_bytes);
+        let mut req = Request::new("describe", json!({}));
+        if let Some(tok) = self.socket_token(&endpoint.socket_path) {
+            req = req.with_token(tok);
+        }
+        let resp = client.call(&req).ok()?;
         if !resp.ok {
             return None;
         }

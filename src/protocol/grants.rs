@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 /// Per-resource capability permission level.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CapabilityScope {
     /// No access granted.
@@ -121,6 +121,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 #[derive(Debug, Default, Clone)]
 pub struct GrantTable {
     grants: HashMap<String, Grant>,
+    named_grants: HashMap<String, (String, Grant)>,
 }
 
 impl GrantTable {
@@ -134,9 +135,43 @@ impl GrantTable {
         }
     }
 
-    /// Revokes any grant on `resource`, returning `true` if one existed.
+    /// Inserts or replaces an isolated named grant (e.g. per-session) scoped to `resource`.
+    ///
+    /// Removes the grant if `grant.scope == CapabilityScope::None`.
+    pub fn insert_grant(
+        &mut self,
+        grant_id: impl Into<String>,
+        resource: impl Into<String>,
+        grant: Grant,
+    ) {
+        let id = grant_id.into();
+        if grant.scope == CapabilityScope::None {
+            self.named_grants.remove(&id);
+        } else {
+            self.named_grants.insert(id, (resource.into(), grant));
+        }
+    }
+
+    /// Revokes the direct single-resource grant on `resource` (leaving any named grants inserted
+    /// via [`Self::insert_grant`] untouched). Returns `true` if one existed.
     pub fn revoke(&mut self, resource: &str) -> bool {
         self.grants.remove(resource).is_some()
+    }
+
+    /// Revokes a single named grant by `grant_id` without affecting other grants on the same
+    /// resource. Returns `true` if the grant existed.
+    pub fn revoke_grant(&mut self, grant_id: &str) -> bool {
+        self.named_grants.remove(grant_id).is_some()
+    }
+
+    /// Returns the total number of grants currently registered (single-resource + named).
+    pub fn len(&self) -> usize {
+        self.grants.len() + self.named_grants.len()
+    }
+
+    /// Returns `true` if no grants are currently registered.
+    pub fn is_empty(&self) -> bool {
+        self.grants.is_empty() && self.named_grants.is_empty()
     }
 
     /// Returns the active scope for `resource` right now (without token/PID).
@@ -164,7 +199,8 @@ impl GrantTable {
         self.scope_for_full(resource, now_unix, token, None)
     }
 
-    /// Evaluates the grant checking TTL, constant-time bearer token, and optional kernel peer PID.
+    /// Evaluates grants for `resource` checking TTL, constant-time bearer token, and optional peer PID,
+    /// returning the highest matching [`CapabilityScope`].
     pub fn scope_for_full(
         &self,
         resource: &str,
@@ -172,12 +208,39 @@ impl GrantTable {
         token: Option<&str>,
         peer_pid: Option<u32>,
     ) -> CapabilityScope {
-        self.grants
+        let direct = self
+            .grants
             .get(resource)
             .filter(|g| {
                 g.is_active_at(now_unix) && g.matches_token(token) && g.matches_pid(peer_pid)
             })
-            .map_or(CapabilityScope::None, |g| g.scope)
+            .map_or(CapabilityScope::None, |g| g.scope);
+        self.named_grants
+            .values()
+            .filter(|(res, g)| {
+                res == resource
+                    && g.is_active_at(now_unix)
+                    && g.matches_token(token)
+                    && g.matches_pid(peer_pid)
+            })
+            .fold(direct, |best, (_, g)| best.max(g.scope))
+    }
+
+    /// Evaluates every active grant matching `token` and optional `peer_pid` across all resources,
+    /// returning the highest permitted [`CapabilityScope`].
+    pub fn max_scope_for_caller(
+        &self,
+        now_unix: u64,
+        token: Option<&str>,
+        peer_pid: Option<u32>,
+    ) -> CapabilityScope {
+        self.grants
+            .values()
+            .chain(self.named_grants.values().map(|(_, g)| g))
+            .filter(|g| {
+                g.is_active_at(now_unix) && g.matches_token(token) && g.matches_pid(peer_pid)
+            })
+            .fold(CapabilityScope::None, |best, g| best.max(g.scope))
     }
 
     /// Returns `true` if `resource` currently allows reads.
@@ -204,6 +267,7 @@ impl GrantTable {
     pub fn prune_expired(&mut self) {
         let now = unix_now_secs();
         self.grants.retain(|_, g| g.is_active_at(now));
+        self.named_grants.retain(|_, (_, g)| g.is_active_at(now));
     }
 }
 
