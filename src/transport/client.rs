@@ -172,9 +172,7 @@ impl Session {
                 )))
             })?;
 
-        if let Err(err) = write_frame(&mut self.writer, req) {
-            return Err(CallError::BeforeSend(err));
-        }
+        write_frame_classified(&mut self.writer, req)?;
 
         let res = self.read_response_until_deadline(req.id, deadline, &mut on_event);
         self.restore_read_timeout();
@@ -264,6 +262,53 @@ impl Session {
     fn restore_read_timeout(&self) {
         self.apply_read_timeout(Some(self.io_timeout));
     }
+}
+
+fn write_frame_classified<W: Write, T: serde::Serialize>(
+    writer: &mut W,
+    value: &T,
+) -> Result<(), CallError> {
+    let mut json = serde_json::to_string(value)
+        .map_err(|e| CallError::BeforeSend(TransportError::Serde(e)))?;
+    json.push('\n');
+    let bytes = json.as_bytes();
+    let mut written = 0usize;
+    while written < bytes.len() {
+        match writer.write(&bytes[written..]) {
+            Ok(0) => {
+                let err = TransportError::Io(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write whole frame",
+                ));
+                return Err(if written == 0 {
+                    CallError::BeforeSend(err)
+                } else {
+                    CallError::AfterSend(err)
+                });
+            }
+            Ok(n) => written += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                let clean_before = written == 0
+                    && matches!(
+                        e.kind(),
+                        io::ErrorKind::BrokenPipe
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::NotConnected
+                    );
+                let err = TransportError::Io(e);
+                return Err(if clean_before {
+                    CallError::BeforeSend(err)
+                } else {
+                    CallError::AfterSend(err)
+                });
+            }
+        }
+    }
+    writer
+        .flush()
+        .map_err(|e| CallError::AfterSend(TransportError::Io(e)))
 }
 
 /// Synchronous, zero-runtime `tieline` client over a local Unix socket or Windows Named Pipe.
@@ -414,5 +459,79 @@ mod tests {
 
         let err_resp = Response::err(ErrorCode::Timeout, "server timeout").with_id(Some(1));
         assert_eq!(err_resp.error.unwrap().code, ErrorCode::Timeout);
+    }
+
+    #[test]
+    fn write_frame_classified_treats_partial_write_and_timeout_as_ambiguous_after_send() {
+        struct ScriptedWriter {
+            first_write: Option<io::Result<usize>>,
+            second_write: Option<io::Result<usize>>,
+            flush_err: Option<io::ErrorKind>,
+        }
+
+        impl Write for ScriptedWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if let Some(res) = self.first_write.take() {
+                    return res;
+                }
+                if let Some(res) = self.second_write.take() {
+                    return res;
+                }
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                if let Some(kind) = self.flush_err.take() {
+                    return Err(io::Error::from(kind));
+                }
+                Ok(())
+            }
+        }
+
+        let req = Request::new("rw_op", json!({}));
+
+        // 0 bytes written + BrokenPipe => clean BeforeSend (safe to reconnect & execute once).
+        let mut w_pipe = ScriptedWriter {
+            first_write: Some(Err(io::Error::from(io::ErrorKind::BrokenPipe))),
+            second_write: None,
+            flush_err: None,
+        };
+        assert!(matches!(
+            write_frame_classified(&mut w_pipe, &req),
+            Err(CallError::BeforeSend(_))
+        ));
+
+        // 0 bytes written + TimedOut => ambiguous AfterSend (never blindly retry writes).
+        let mut w_timeout = ScriptedWriter {
+            first_write: Some(Err(io::Error::from(io::ErrorKind::TimedOut))),
+            second_write: None,
+            flush_err: None,
+        };
+        assert!(matches!(
+            write_frame_classified(&mut w_timeout, &req),
+            Err(CallError::AfterSend(_))
+        ));
+
+        // Partial write (>0 bytes) + BrokenPipe => ambiguous AfterSend.
+        let mut w_partial = ScriptedWriter {
+            first_write: Some(Ok(5)),
+            second_write: Some(Err(io::Error::from(io::ErrorKind::BrokenPipe))),
+            flush_err: None,
+        };
+        assert!(matches!(
+            write_frame_classified(&mut w_partial, &req),
+            Err(CallError::AfterSend(_))
+        ));
+
+        // Full write + flush error => ambiguous AfterSend.
+        let mut w_flush = ScriptedWriter {
+            first_write: None,
+            second_write: None,
+            flush_err: Some(io::ErrorKind::BrokenPipe),
+        };
+        assert!(matches!(
+            write_frame_classified(&mut w_flush, &req),
+            Err(CallError::AfterSend(_))
+        ));
     }
 }

@@ -7,6 +7,8 @@
 
 A fast, zero-bloat, capability-scoped local NDJSON IPC protocol for tools and AI agent harnesses (terminals, editors, daemons, dev servers).
 
+See the full RFC-style protocol specification in [docs/tieline-1.md](docs/tieline-1.md).
+
 ## Why `tieline/1` instead of MCP for local tools?
 
 | Dimension | MCP | `tieline/1` |
