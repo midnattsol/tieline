@@ -15,6 +15,7 @@ use std::time::Duration;
 use std::os::unix::net::{UnixListener, UnixStream};
 
 use crate::protocol::{ErrorCode, Event, Request, Response};
+use crate::pubsub::EventBus;
 
 #[cfg(unix)]
 use super::discovery::verify_peer_credentials;
@@ -88,6 +89,10 @@ impl EventSender {
         self.closed.store(true, Ordering::Release);
     }
 
+    pub(crate) fn same_session(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.writer, &other.writer)
+    }
+
     /// Pushes a single NDJSON [`Event`] frame to the connected client.
     pub fn send(&self, event: &Event) -> Result<(), TransportError> {
         if self.is_closed() {
@@ -133,6 +138,8 @@ pub struct ServerConfig {
     pub max_line_bytes: usize,
     /// Per-connection read/write timeout.
     pub io_timeout: Duration,
+    /// Optional pub-sub [`EventBus`] enabling built-in `"subscribe"` / `"unsubscribe"` ops.
+    pub event_bus: Option<EventBus>,
 }
 
 impl ServerConfig {
@@ -144,12 +151,19 @@ impl ServerConfig {
             max_concurrent_clients: DEFAULT_MAX_CONCURRENT_CLIENTS,
             max_line_bytes: DEFAULT_MAX_LINE_BYTES,
             io_timeout: Duration::from_secs(35),
+            event_bus: None,
         }
     }
 
     /// Configures an atomic `latest` symlink pointing to `socket_path`.
     pub fn with_latest_symlink(mut self, path: impl Into<PathBuf>) -> Self {
         self.latest_symlink = Some(path.into());
+        self
+    }
+
+    /// Attaches an [`EventBus`] so clients can subscribe to server-pushed topic events.
+    pub fn with_event_bus(mut self, bus: EventBus) -> Self {
+        self.event_bus = Some(bus);
         self
     }
 }
@@ -159,12 +173,18 @@ pub struct Server {
     pub(super) socket_path: PathBuf,
     pub(super) latest_symlink: Option<PathBuf>,
     pub(super) shutdown: Arc<AtomicBool>,
+    pub(super) event_bus: Option<EventBus>,
 }
 
 impl Server {
     /// Returns the bound socket or Named Pipe path.
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
+    }
+
+    /// Returns the attached [`EventBus`], if configured via [`ServerConfig::with_event_bus`].
+    pub fn event_bus(&self) -> Option<&EventBus> {
+        self.event_bus.as_ref()
     }
 
     /// Binds a local `tieline` server with a simple `Request -> Response` handler.
@@ -218,6 +238,8 @@ impl Server {
         let shutdown_bg = Arc::clone(&shutdown);
         let active_clients = Arc::new(AtomicUsize::new(0));
         let in_flight: Arc<InFlightMap> = Arc::new(Mutex::new(HashMap::new()));
+        let event_bus = config.event_bus.clone();
+        let bus_bg = event_bus.clone();
         let handler = Arc::new(handler);
         let max_clients = config.max_concurrent_clients.max(1);
         let max_line = config.max_line_bytes.max(1024);
@@ -266,10 +288,21 @@ impl Server {
                     let h = Arc::clone(&handler);
                     let counter = Arc::clone(&active_clients);
                     let reg = Arc::clone(&in_flight);
+                    let bus_conn = bus_bg.clone();
+                    let stop_conn = Arc::clone(&shutdown_bg);
                     let _ = thread::Builder::new()
                         .name("tieline-client".to_owned())
                         .spawn(move || {
-                            handle_connection(stream, peer, h.as_ref(), &reg, max_line, io_timeout);
+                            handle_connection(
+                                stream,
+                                peer,
+                                h.as_ref(),
+                                &reg,
+                                bus_conn.as_ref(),
+                                &stop_conn,
+                                max_line,
+                                io_timeout,
+                            );
                             counter.fetch_sub(1, Ordering::AcqRel);
                         });
                 }
@@ -279,6 +312,7 @@ impl Server {
             socket_path: config.socket_path,
             latest_symlink: config.latest_symlink,
             shutdown,
+            event_bus,
         })
     }
 
@@ -340,11 +374,14 @@ impl Drop for CancelGuard<'_> {
 }
 
 #[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
 fn handle_connection<F>(
     stream: UnixStream,
     peer: PeerCred,
     handler: &F,
     in_flight: &InFlightMap,
+    event_bus: Option<&EventBus>,
+    shutdown: &AtomicBool,
     max_line: usize,
     io_timeout: Duration,
 ) where
@@ -357,16 +394,93 @@ fn handle_connection<F>(
     };
     let events = EventSender::new(writer_stream);
     let mut reader = BufReader::new(stream);
-    handle_stream_loop(&mut reader, &events, peer, handler, in_flight, max_line);
+    handle_stream_loop(
+        &mut reader,
+        &events,
+        peer,
+        handler,
+        in_flight,
+        event_bus,
+        shutdown,
+        max_line,
+    );
 }
 
 #[cfg(any(unix, windows))]
+fn handle_cancel_request(req: &Request, peer: PeerCred, in_flight: &InFlightMap) -> Response {
+    let target = req
+        .params
+        .get("target_id")
+        .and_then(serde_json::Value::as_u64);
+    let cancelled = target
+        .and_then(|tid| in_flight.lock().ok()?.get(&(peer.pid, tid)).cloned())
+        .map(|tokens| {
+            for tok in &tokens {
+                tok.cancel();
+            }
+            !tokens.is_empty()
+        })
+        .unwrap_or(false);
+    Response::ok(serde_json::json!({
+        "cancelled": cancelled,
+        "target_id": target,
+    }))
+    .with_id(req.id)
+}
+
+#[cfg(any(unix, windows))]
+fn handle_pubsub_request(
+    req: &Request,
+    events: &EventSender,
+    bus: &EventBus,
+) -> Option<Response> {
+    match req.op.as_str() {
+        "subscribe" => {
+            let topics: Vec<String> = req
+                .params
+                .get("topics")
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let resp = match bus.subscribe(events, topics) {
+                Some(sub) => Response::ok(serde_json::json!({
+                    "subscription_id": sub.id,
+                    "topics": sub.topics,
+                })),
+                None => Response::err(ErrorCode::Busy, "too many active subscribers"),
+            };
+            Some(resp.with_id(req.id))
+        }
+        "unsubscribe" => {
+            let removed = match req
+                .params
+                .get("subscription_id")
+                .and_then(serde_json::Value::as_u64)
+            {
+                Some(id) => usize::from(bus.unsubscribe_for_sender(events, id)),
+                None => bus.unsubscribe_sender(events),
+            };
+            Some(Response::ok(serde_json::json!({ "removed": removed })).with_id(req.id))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(any(unix, windows))]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn handle_stream_loop<R, F>(
     reader: &mut BufReader<R>,
     events: &EventSender,
     peer: PeerCred,
     handler: &F,
     in_flight: &InFlightMap,
+    event_bus: Option<&EventBus>,
+    shutdown: &AtomicBool,
     max_line: usize,
 ) where
     R: io::Read,
@@ -379,43 +493,29 @@ pub(super) fn handle_stream_loop<R, F>(
                     continue;
                 }
                 let resp = match serde_json::from_str::<Request>(&line) {
-                    Ok(req) if req.op == "cancel" => {
-                        let req_id = req.id;
-                        let target = req
-                            .params
-                            .get("target_id")
-                            .and_then(serde_json::Value::as_u64);
-                        let cancelled = target
-                            .and_then(|tid| in_flight.lock().ok()?.get(&(peer.pid, tid)).cloned())
-                            .map(|tokens| {
-                                for tok in &tokens {
-                                    tok.cancel();
-                                }
-                                !tokens.is_empty()
-                            })
-                            .unwrap_or(false);
-                        Response::ok(serde_json::json!({
-                            "cancelled": cancelled,
-                            "target_id": target,
-                        }))
-                        .with_id(req_id)
-                    }
+                    Ok(req) if req.op == "cancel" => handle_cancel_request(&req, peer, in_flight),
                     Ok(req) => {
-                        let req_id = req.id;
-                        let token = CancelToken::default();
-                        events.set_cancel_token(token.clone());
-                        let key = req_id.map(|id| (peer.pid, id));
-                        if let Some(k) = key
-                            && let Ok(mut map) = in_flight.lock()
+                        if let Some(resp) =
+                            event_bus.and_then(|bus| handle_pubsub_request(&req, events, bus))
                         {
-                            map.entry(k).or_default().push(token.clone());
+                            resp
+                        } else {
+                            let req_id = req.id;
+                            let token = CancelToken::default();
+                            events.set_cancel_token(token.clone());
+                            let key = req_id.map(|id| (peer.pid, id));
+                            if let Some(k) = key
+                                && let Ok(mut map) = in_flight.lock()
+                            {
+                                map.entry(k).or_default().push(token.clone());
+                            }
+                            let _guard = CancelGuard {
+                                in_flight,
+                                key,
+                                token,
+                            };
+                            handler(req, peer, events).with_id(req_id)
                         }
-                        let _guard = CancelGuard {
-                            in_flight,
-                            key,
-                            token,
-                        };
-                        handler(req, peer, events).with_id(req_id)
                     }
                     Err(e) => {
                         Response::err(ErrorCode::InvalidRequest, format!("invalid json: {e}"))
@@ -433,8 +533,21 @@ pub(super) fn handle_stream_loop<R, F>(
                 ));
                 break;
             }
+            Err(TransportError::Io(e))
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) && !shutdown.load(Ordering::Acquire)
+                    && !events.is_closed()
+                    && event_bus.is_some_and(|bus| bus.has_active_for(events)) =>
+            {
+                continue;
+            }
             Err(_) => break,
         }
     }
     events.mark_closed();
+    if let Some(bus) = event_bus {
+        bus.unsubscribe_sender(events);
+    }
 }

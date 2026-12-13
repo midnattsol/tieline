@@ -10,11 +10,13 @@
 //! - **Hardened local transport** (`0700`/`0600` Unix sockets + `SO_PEERCRED` / `getpeereid`,
 //!   and Windows Named Pipes).
 //! - **Multi-service [`Hub`]** router + optional **`mcp-bridge`** feature (`tieline_read` / `tieline_write`).
+//! - **Topic-filtered pub-sub [`EventBus`]** (`subscribe` / `unsubscribe` + push [`Event`] fan-out).
 
 pub mod hub;
 #[cfg(feature = "mcp-bridge")]
 pub mod mcp_bridge;
 pub mod protocol;
+pub mod pubsub;
 pub mod transport;
 
 pub use hub::{Hub, HubService};
@@ -23,6 +25,7 @@ pub use protocol::{
     OpEffect, OpSpec, Request, Response, StreamFrame, WaitCondition, slice_delta_lines,
     unix_now_secs,
 };
+pub use pubsub::{DEFAULT_MAX_SUBSCRIBERS, EventBus, Subscription, topic_matches};
 #[cfg(unix)]
 pub use transport::verify_peer_credentials;
 pub use transport::{

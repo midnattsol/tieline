@@ -201,6 +201,20 @@ impl Hub {
             .connect_session()
     }
 
+    /// Opens a dedicated unpooled [`Session`] to `service` and subscribes to `topics`.
+    ///
+    /// Returns `(session, subscription_id)` ready for [`Session::read_event`] /
+    /// [`Session::read_event_timeout`].
+    pub fn subscribe(
+        &self,
+        service: &str,
+        topics: &[&str],
+    ) -> Result<(Session, u64), TransportError> {
+        let mut session = self.open_session(service)?;
+        let sub_id = session.subscribe(topics)?;
+        Ok((session, sub_id))
+    }
+
     /// Generates combined compact LLM instructions for all discovered services (~70 tokens each).
     pub fn compact_instructions(&self) -> String {
         let services = self.services.read().unwrap_or_else(PoisonError::into_inner);

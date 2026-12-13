@@ -60,6 +60,67 @@ impl Session {
         }
     }
 
+    /// Reads the next push [`Event`] waiting up to `timeout` before returning `TimedOut`.
+    pub fn read_event_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<Event>, TransportError> {
+        self.apply_read_timeout(Some(timeout));
+        let res = self.read_event();
+        self.restore_read_timeout();
+        res
+    }
+
+    /// Subscribes this persistent session to `topics` via the built-in `"subscribe"` op.
+    ///
+    /// Returns the assigned `subscription_id` on success.
+    pub fn subscribe(&mut self, topics: &[&str]) -> Result<u64, TransportError> {
+        let req = Request::new("subscribe", serde_json::json!({ "topics": topics }));
+        let resp = self.call(&req)?;
+        if !resp.ok {
+            let msg = resp
+                .error
+                .map(|e| e.message)
+                .unwrap_or_else(|| "subscribe rejected".to_owned());
+            return Err(TransportError::Io(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                msg,
+            )));
+        }
+        resp.data
+            .as_ref()
+            .and_then(|d| d.get("subscription_id"))
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| {
+                TransportError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "missing subscription_id in subscribe response",
+                ))
+            })
+    }
+
+    /// Unsubscribes `subscription_id` (or all subscriptions on this session when `None`).
+    pub fn unsubscribe(&mut self, subscription_id: Option<u64>) -> Result<usize, TransportError> {
+        let params = match subscription_id {
+            Some(id) => serde_json::json!({ "subscription_id": id }),
+            None => serde_json::json!({}),
+        };
+        let resp = self.call(&Request::new("unsubscribe", params))?;
+        if !resp.ok {
+            let msg = resp
+                .error
+                .map(|e| e.message)
+                .unwrap_or_else(|| "unsubscribe rejected".to_owned());
+            return Err(TransportError::Io(io::Error::other(msg)));
+        }
+        Ok(resp
+            .data
+            .as_ref()
+            .and_then(|d| d.get("removed"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as usize)
+    }
+
     /// Sends a request and waits for its matching [`Response`], delivering push [`Event`] frames
     /// to `on_event` until `max_total_timeout` (clamped to [`Self::MAX_CALL_TIMEOUT`]) elapses.
     pub fn call_with_events<F>(

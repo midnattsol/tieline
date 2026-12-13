@@ -1,0 +1,120 @@
+//! Integration tests for `tieline` pub-sub (`EventBus`, `subscribe`, `unsubscribe`, `Hub::subscribe`).
+
+#![cfg(unix)]
+
+use std::time::Duration;
+
+use serde_json::json;
+use tieline::{EventBus, Hub, Manifest, OpEffect, OpSpec, Response, Server, ServerConfig};
+
+fn spawn_pubsub_server(
+    dir: &std::path::Path,
+    name: &str,
+    io_timeout: Duration,
+    bus: EventBus,
+) -> (Server, std::path::PathBuf) {
+    let sock = dir.join(format!("{name}-{}.sock", std::process::id()));
+    let manifest = Manifest::new(
+        name,
+        "0.2.0",
+        vec![OpSpec {
+            op: "ping".to_owned(),
+            usage: "ping".to_owned(),
+            summary: "Ping".to_owned(),
+            requires_write: false,
+            effect: OpEffect::ReadOnly,
+            idempotent: true,
+            params_schema: None,
+        }],
+    );
+    let mut cfg = ServerConfig::new(&sock).with_event_bus(bus);
+    cfg.io_timeout = io_timeout;
+    let server = Server::bind(cfg, move |req| match req.op.as_str() {
+        "describe" => Response::ok(json!({ "manifest": manifest })),
+        "ping" => Response::ok(json!({ "pong": true })),
+        _ => Response::err(tieline::ErrorCode::NotFound, "unknown"),
+    })
+    .expect("bind pubsub server");
+    (server, sock)
+}
+
+#[test]
+fn pubsub_filters_topics_deduplicates_session_and_isolates_unsubscribe() {
+    let dir = std::env::temp_dir().join(format!("tieline-pubsub-1-{}", std::process::id()));
+    let bus = EventBus::new();
+    let (server, _sock) = spawn_pubsub_server(&dir, "cynamon", Duration::from_secs(2), bus.clone());
+
+    let hub = Hub::new().with_timeout(Duration::from_secs(2));
+    assert_eq!(hub.refresh_in(&dir), 1);
+
+    let (mut s_rev, sub_rev) = hub.subscribe("cynamon", &["review.*"]).expect("sub review");
+    // Overlapping wildcard on the same session must still receive each event only once.
+    let _sub_all_same = s_rev.subscribe(&["*"]).expect("sub star on same session");
+    let (mut s_prop, sub_prop) = hub
+        .subscribe("cynamon", &["proposal.created"])
+        .expect("sub proposal");
+    assert_eq!(bus.subscriber_count(), 3);
+
+    // Client 1 cannot unsubscribe client 2's subscription ID.
+    assert_eq!(s_rev.unsubscribe(Some(sub_prop)).expect("unsub foreign"), 0);
+    assert_eq!(bus.subscriber_count(), 3);
+
+    assert_eq!(bus.publish("review.completed", json!({ "id": "r1" })), 1);
+    let ev1 = s_rev
+        .read_event_timeout(Duration::from_secs(1))
+        .expect("read ev1")
+        .expect("ev1 present");
+    assert_eq!(ev1.event, "review.completed");
+    assert_eq!(ev1.data["id"], "r1");
+    assert_eq!(ev1.seq, Some(1));
+
+    assert_eq!(bus.publish("proposal.created", json!({ "id": "p1" })), 2);
+    let ev_prop = s_prop
+        .read_event_timeout(Duration::from_secs(1))
+        .expect("read proposal")
+        .expect("ev_prop present");
+    assert_eq!(ev_prop.event, "proposal.created");
+    assert_eq!(ev_prop.seq, Some(2));
+
+    let ev_rev_also = s_rev
+        .read_event_timeout(Duration::from_secs(1))
+        .expect("read proposal on star sub")
+        .expect("ev present");
+    assert_eq!(ev_rev_also.event, "proposal.created");
+
+    assert_eq!(s_rev.unsubscribe(Some(sub_rev)).expect("unsub rev"), 1);
+    assert_eq!(s_rev.unsubscribe(None).expect("unsub rest"), 1);
+    drop(s_prop);
+    // Publishing prunes the disconnected session cleanly.
+    let _ = bus.publish("proposal.created", json!({ "id": "p2" }));
+    assert_eq!(bus.subscriber_count(), 0);
+
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn subscribed_session_survives_server_io_timeout() {
+    let dir = std::env::temp_dir().join(format!("tieline-pubsub-2-{}", std::process::id()));
+    let bus = EventBus::new();
+    let (server, _sock) =
+        spawn_pubsub_server(&dir, "cynamon", Duration::from_millis(80), bus.clone());
+
+    let hub = Hub::new().with_timeout(Duration::from_secs(2));
+    assert_eq!(hub.refresh_in(&dir), 1);
+
+    let (mut session, _sub) = hub.subscribe("cynamon", &["review.*"]).expect("subscribe");
+    // Sleep longer than server `io_timeout` (80ms) to verify the subscription keeps the stream alive.
+    std::thread::sleep(Duration::from_millis(200));
+
+    assert_eq!(bus.publish("review.completed", json!({ "id": "r-late" })), 1);
+    let ev = session
+        .read_event_timeout(Duration::from_secs(1))
+        .expect("read after idle")
+        .expect("event present");
+    assert_eq!(ev.event, "review.completed");
+    assert_eq!(ev.data["id"], "r-late");
+
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}

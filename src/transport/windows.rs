@@ -52,6 +52,8 @@ where
     let shutdown_bg = Arc::clone(&shutdown);
     let active_clients = Arc::new(AtomicUsize::new(0));
     let in_flight: Arc<InFlightMap> = Arc::new(Mutex::new(HashMap::new()));
+    let event_bus = config.event_bus.clone();
+    let bus_bg = event_bus.clone();
     let handler = Arc::new(handler);
     let max_clients = config.max_concurrent_clients.max(1);
     let max_line = config.max_line_bytes.max(1024);
@@ -95,6 +97,8 @@ where
                 let h = Arc::clone(&handler);
                 let counter = Arc::clone(&active_clients);
                 let reg = Arc::clone(&in_flight);
+                let bus_conn = bus_bg.clone();
+                let stop_conn = Arc::clone(&shutdown_bg);
                 let _ = thread::Builder::new()
                     .name("tieline-win-client".to_owned())
                     .spawn(move || {
@@ -108,6 +112,8 @@ where
                                 peer,
                                 h.as_ref(),
                                 &reg,
+                                bus_conn.as_ref(),
+                                &stop_conn,
                                 max_line,
                             );
                         }
@@ -120,5 +126,6 @@ where
         socket_path: config.socket_path,
         latest_symlink: None,
         shutdown,
+        event_bus,
     })
 }
