@@ -1,2 +1,7 @@
 /target
 Cargo.lock
+/sdk/typescript/node_modules/
+/sdk/typescript/dist/
+/sdk/python/build/
+/sdk/python/*.egg-info/
+__pycache__/

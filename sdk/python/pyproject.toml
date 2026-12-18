@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tieline"
+version = "0.3.0"
+description = "Synchronous local client for tieline/1"
+requires-python = ">=3.10"
+
+[tool.setuptools]
+py-modules = ["tieline", "tieline_mailbox", "tieline_workspace"]
+
+[project.scripts]
+tieline-mailbox = "tieline_mailbox:main"
+tieline-workspace = "tieline_workspace:main"

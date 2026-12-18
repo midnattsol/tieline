@@ -128,6 +128,7 @@ where
         socket_path: config.socket_path,
         latest_symlink: None,
         shutdown,
+        managed_bus: false,
         event_bus,
     })
 }

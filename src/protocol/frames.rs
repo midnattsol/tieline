@@ -162,6 +162,9 @@ pub struct Request {
     /// Optional caller-assigned request ID (used for correlation and `cancel`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<u64>,
+    /// Optional retry key for handlers using an idempotency cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
     /// Operation verb to invoke.
     pub op: String,
     /// JSON parameters object for the operation.
@@ -186,6 +189,7 @@ impl Request {
     pub fn new(op: impl Into<String>, params: Value) -> Self {
         Self {
             id: None,
+            idempotency_key: None,
             op: op.into(),
             params,
             cursor: None,
@@ -193,6 +197,12 @@ impl Request {
             token: None,
             timeout_ms: None,
         }
+    }
+
+    /// Identifies one logical operation across retries on a supporting server.
+    pub fn with_idempotency_key(mut self, key: impl Into<String>) -> Self {
+        self.idempotency_key = Some(key.into());
+        self
     }
 
     /// Assigns a correlation/cancellation `id` to this request.

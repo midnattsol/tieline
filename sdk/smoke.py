@@ -1,0 +1,69 @@
+"""Cross-language crash/restart test. Run after cargo build --features persistence."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+from contextlib import contextmanager
+from python.tieline import Client
+
+ROOT = Path(__file__).resolve().parents[1]
+BIN = ROOT / "target/debug/tieline"
+
+
+@contextmanager
+def serve(path, state):
+    credentials = [dict(session_id="test", agent=agent, token=agent)
+                   for agent in ("alice", "bob")]
+    daemon = subprocess.Popen([BIN, "serve", path, state],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        daemon.stdin.write(json.dumps(credentials).encode())
+        daemon.stdin.close()
+        assert daemon.stdout.readline() == b"ready\n"
+        yield
+    finally:
+        daemon.kill()
+        daemon.wait()
+        daemon.stdout.close()
+
+
+def run():
+    with tempfile.TemporaryDirectory() as work:
+        path = Path(work) / "agents.sock"
+        state = Path(work) / "state"
+        alice = Client(path, "alice", "test")
+        bob = Client(path, "bob", "test")
+        proposal = dict(id="h", task="parser", revision=1, to="bob",
+                        objective="Fix parser", pending=["tests"],
+                        refs=["tieline://test/log"])
+        with serve(path, state):
+            with alice.lease("parser.rs", 3000) as fence:
+                assert bob.call("lease.get", {"resource": "parser.rs"})["data"]["fence"] == fence
+            alice.call("task.update", dict(id="parser", files=["parser.rs"], progress="started",
+                                           pending_tests=["unit"], revision=0))
+            alice.call("resource.put", dict(id="log", readers=["bob"], text="test failed"))
+            alice.call("agent.question", dict(id="q", to="bob", text="Ready?"))
+            snapshot = bob.call("agent.snapshot")["data"]
+            alice.call("handoff", proposal)
+        with serve(path, state):
+            assert alice.call("agent.question", dict(id="q", to="bob", text="Ready?"))["data"]["status"] == "accepted"
+            assert alice.call("handoff", proposal)["data"]["status"] == "pending"
+            subprocess.run(["node", ROOT / "sdk/smoke.mts", path, str(snapshot["cursor"]),
+                            snapshot["epoch"]], check=True, timeout=10)
+        with serve(path, state):
+            reply = subprocess.check_output([BIN, "call", path], env={**os.environ, "TIELINE_TOKEN":"bob"},
+                    input=b'{"op":"task.get","params":{"session_id":"test","id":"parser"}}')
+            assert json.loads(reply)["data"]["owner"] == "bob"
+            events = alice.subscribe(["agent.test.alice.*"])
+            try:
+                assert next(events)["replayed"] == 1
+                assert next(events)["data"]["status"] == "accepted"
+            finally:
+                events.close()
+            assert bob.call("handoff.accept", {"id":"h"})["data"]["status"] == "accepted"
+            assert alice.call("task.get", {"id":"parser"})["data"]["task"]["revision"] == 2
+
+
+if __name__ == "__main__":
+    run()

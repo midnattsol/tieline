@@ -1,0 +1,16 @@
+{
+  "name": "tieline",
+  "version": "0.3.0",
+  "type": "module",
+  "private": true,
+  "exports": "./dist/tieline.js",
+  "types": "./dist/tieline.d.ts",
+  "files": ["dist"],
+  "scripts": {
+    "build": "tsc --strict --module nodenext --target es2023 --types node --declaration --outDir dist tieline.ts"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3",
+    "@types/node": "^24.0.0"
+  }
+}

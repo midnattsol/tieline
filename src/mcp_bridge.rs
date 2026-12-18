@@ -412,6 +412,7 @@ fn tool_input_schema() -> Value {
             "op": { "type": "string", "description": "Operation name (e.g. 'list', 'search', 'review.wait', 'proposal.create')." },
             "params": { "type": "object", "description": "Operation parameters." },
             "cursor": { "type": "integer", "description": "Optional incremental delta cursor." },
+            "idempotency_key": { "type": "string", "description": "Retry key for supporting servers only." },
             "max_bytes": { "type": "integer", "description": "Optional response byte budget." },
             "timeout_ms": { "type": "integer", "description": "Optional call timeout in milliseconds (max 600000)." }
         }
@@ -534,6 +535,12 @@ where
 
     let op_params = args.get("params").cloned().unwrap_or_else(|| json!({}));
     let mut tieline_req = Request::new(op, op_params).with_id(tieline_req_id);
+    if let Some(key) = args.get("idempotency_key") {
+        let Some(key) = key.as_str() else {
+            return jsonrpc_err(id, -32602, "invalid idempotency_key".to_owned());
+        };
+        tieline_req = tieline_req.with_idempotency_key(key);
+    }
     if let Some(c) = args.get("cursor").and_then(Value::as_u64) {
         tieline_req = tieline_req.with_cursor(c);
     }

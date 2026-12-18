@@ -4,7 +4,9 @@ mod delta;
 mod frames;
 mod grants;
 
-pub use delta::{DeltaSlice, slice_delta_lines};
+pub use delta::{
+    DeltaSlice, ForwardPage, slice_delta_forward, slice_delta_lines, slice_json_items,
+};
 pub use frames::{
     ErrorCode, ErrorInfo, Event, Manifest, OpEffect, OpSpec, Request, Response, StreamFrame,
     WaitCondition,

@@ -60,6 +60,24 @@ impl Session {
         }
     }
 
+    /// Blocks on a dedicated subscription without an idle read deadline.
+    /// A harness can dispatch each frame to its own wake-up mechanism.
+    /// Returns on disconnect, callback error or transport failure.
+    pub fn listen(
+        &mut self,
+        mut on_event: impl FnMut(Event) -> io::Result<()>,
+    ) -> Result<(), TransportError> {
+        self.apply_read_timeout(None);
+        let result = (|| {
+            while let Some(event) = self.read_event()? {
+                on_event(event)?;
+            }
+            Ok(())
+        })();
+        self.restore_read_timeout();
+        result
+    }
+
     /// Reads the next push [`Event`] waiting up to `timeout` before returning `TimedOut`.
     pub fn read_event_timeout(
         &mut self,
@@ -112,6 +130,34 @@ impl Session {
                     "missing subscription_id in subscribe response",
                 ))
             })
+    }
+
+    /// Requests ordered replay on a fresh session. Pass zero for the beginning,
+    /// or the last processed sequence and its epoch to resume. Discard the
+    /// session on error (older servers may ignore the cursor).
+    pub fn subscribe_from(
+        &mut self,
+        topics: &[&str],
+        cursor: u64,
+        epoch: Option<&str>,
+        token: Option<&str>,
+    ) -> Result<crate::ReplaySubscription, TransportError> {
+        let mut req =
+            Request::new("subscribe", serde_json::json!({"topics":topics})).with_cursor(cursor);
+        if let Some(epoch) = epoch {
+            req.params["epoch"] = epoch.into();
+        }
+        req.token = token.map(str::to_owned);
+        let resp = self.call(&req)?;
+        if let Some(err) = resp.error {
+            let kind = match err.code {
+                crate::ErrorCode::Denied => io::ErrorKind::PermissionDenied,
+                crate::ErrorCode::Busy => io::ErrorKind::WouldBlock,
+                _ => io::ErrorKind::InvalidInput,
+            };
+            return Err(io::Error::new(kind, err.message).into());
+        }
+        Ok(serde_json::from_value(resp.data.unwrap_or_default())?)
     }
 
     /// Unsubscribes `subscription_id` (or all subscriptions on this session when `None`).
@@ -385,6 +431,78 @@ impl Client {
     #[cfg(not(any(unix, windows)))]
     pub fn connect_session(&self) -> Result<Session, TransportError> {
         Err(TransportError::UnsupportedPlatform)
+    }
+
+    /// Reconnects an ordered subscription after transient transport failures.
+    /// Return false from the callback to stop. Save the epoch and event sequence
+    /// after processing. Authentication errors and expired cursors stop the loop.
+    pub fn follow(
+        &self,
+        topics: &[&str],
+        mut cursor: u64,
+        epoch: Option<&str>,
+        token: Option<&str>,
+        mut receive: impl FnMut(&str, Event) -> io::Result<bool>,
+    ) -> Result<(), TransportError> {
+        let mut epoch = epoch.map(str::to_owned);
+        let mut failures = 0;
+        loop {
+            let mut callback_error = None;
+            let result = (|| -> Result<(), TransportError> {
+                let mut session = self.connect_session()?;
+                let sub = session.subscribe_from(topics, cursor, epoch.as_deref(), token)?;
+                epoch = Some(sub.epoch.clone());
+                let mut remaining = sub.replayed;
+                if remaining == 0 {
+                    cursor = sub.head;
+                }
+                session.apply_read_timeout(None);
+                while let Some(ev) = session.read_event()? {
+                    let seq = ev.seq.ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "missing sequence")
+                    })?;
+                    failures = 0;
+                    match receive(&sub.epoch, ev) {
+                        Ok(false) => return Ok(()),
+                        Err(e) => {
+                            callback_error = Some(e);
+                            return Ok(());
+                        }
+                        Ok(true) => {}
+                    }
+                    cursor = seq;
+                    if remaining > 0 {
+                        remaining -= 1;
+                        if remaining == 0 {
+                            cursor = sub.head;
+                        }
+                    }
+                }
+                Err(io::Error::from(io::ErrorKind::UnexpectedEof).into())
+            })();
+            if let Some(e) = callback_error {
+                return Err(e.into());
+            }
+            match result {
+                Err(TransportError::Io(ref e))
+                    if failures < 8
+                        && matches!(
+                            e.kind(),
+                            io::ErrorKind::NotFound
+                                | io::ErrorKind::ConnectionRefused
+                                | io::ErrorKind::ConnectionReset
+                                | io::ErrorKind::UnexpectedEof
+                                | io::ErrorKind::TimedOut
+                                | io::ErrorKind::WouldBlock
+                                | io::ErrorKind::BrokenPipe
+                        ) =>
+                {
+                    std::thread::sleep(Duration::from_millis((50u64 << failures).min(2000)));
+                    failures += 1;
+                }
+                other => return other,
+            }
+        }
     }
 
     /// Executes a single request/response call over a fresh connection.

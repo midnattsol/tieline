@@ -1,0 +1,11 @@
+[
+  {"op":"hello","params":{"versions":["tieline/1"],"require":["queue","trace"]},"expect":{"protocol":"tieline/1"}},
+  {"op":"hello","params":{"versions":["none"]},"error":"invalid_request"},
+  {"op":"hello","params":{"versions":["tieline/1"],"require":["missing"]},"error":"invalid_request"},
+  {"op":"agent.snapshot","params":{},"expect":{"agent":"bob"}},
+  {"op":"task.get","params":{"id":"absent"},"error":"not_found"},
+  {"op":"context.read","params":{"task":"absent"},"error":"not_found"},
+  {"op":"agent.find","params":{"capabilities":["unknown"]},"expect":{"agents":[]}},
+  {"op":"wait","params":{"any":[]},"error":"invalid_request"},
+  {"op":"wait","params":{"any":[{"free":"absent"}]},"expect":{"index":0,"free":"absent"}}
+]

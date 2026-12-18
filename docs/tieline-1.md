@@ -3,7 +3,7 @@
 | Field | Value |
 | :--- | :--- |
 | **Protocol Identifier** | `tieline/1` |
-| **Document Status** | Draft Standard (Reference Implementation: `tieline` v0.2.2) |
+| **Document Status** | Draft Standard (Reference Implementation: `tieline` v0.3.0) |
 | **Encoding** | UTF-8 Newline-Delimited JSON (NDJSON) |
 | **Transports** | Unix Domain Sockets (`AF_UNIX`, `SOCK_STREAM`), Windows Named Pipes |
 | **Repository** | `https://github.com/midnattsol/tieline` |
@@ -157,6 +157,7 @@ On the Server -> Client stream, `Response` and `Event` frames are multiplexed as
 | `cursor` | `u64` | No | Incremental delta cursor returned by a previous `Response` or `Event`. |
 | `max_bytes` | `usize` | No | Requested payload byte budget cap for the response. |
 | `token` | `string` | No | Optional ephemeral bearer token for capability grant checks. |
+| `idempotency_key` | `string` | No | Optional logical retry key for supporting handlers (§12). |
 | `timeout_ms` | `u64` | No | Optional per-request timeout hint in milliseconds. |
 
 ### 5.2 `Response` Frame (Server -> Client)
@@ -341,15 +342,24 @@ Operations returning growing logs, terminal scrollback, task histories, or large
 
 1. **Cursor semantics**: A `cursor` is an opaque, monotonically non-decreasing `u64` position (e.g., absolute line index or event offset) within a resource's lifetime.
    - When `Request.cursor` is provided, the Server MUST return only items strictly after that cursor position and set `Response.cursor` to the new end position.
-   - If `Request.cursor` is already at or beyond the current end position, the Server MUST return an empty payload with `truncated: false` and the current `cursor`.
+   - For default tail reads, if `Request.cursor` is already at or beyond the current end position, the Server MUST return an empty payload with `truncated: false` and the current `cursor`.
    - **Evicted / expired cursors**: If `Request.cursor` falls behind the Server's retained window (`cursor < base_cursor`, e.g., ring-buffer eviction), the Server SHOULD clamp to `base_cursor` and return the available retained tail (or MAY return `error.code = "invalid_request"` if the operation requires lossless continuity).
    - **Stream reset**: If a resource restarts and resets its cursor epoch such that `Response.cursor < client_cursor`, clients SHOULD treat the response as a stream reset and adopt the new `Response.cursor`.
-2. **Byte budget (`max_bytes`) for text streams**: When `Request.max_bytes` is non-zero and a text/line delta exceeds `max_bytes` UTF-8 bytes:
+2. **Byte budget (`max_bytes`) for default tail reads**: When `Request.max_bytes` is non-zero and a text/line delta exceeds `max_bytes` UTF-8 bytes:
    - The Server MUST keep the **most recent tail** bytes that fit within `max_bytes` (so agents see the latest state/errors rather than stale headers).
    - Slicing MUST occur on a valid **UTF-8 character boundary** (never splitting multi-byte characters).
    - The Server MUST set `Response.truncated = true` and still advance `Response.cursor` to the latest position.
 3. **Byte budget (`max_bytes`) for structured JSON payloads**: When `Response.data` is a structured JSON object or array (e.g., search hits, task records, review findings), the Server MUST preserve valid JSON structure — it MUST drop whole items/elements or truncate specific operation-defined text fields to stay within `max_bytes` and set `Response.truncated = true`, rather than slicing serialized JSON bytes mid-token. If an operation cannot truncate its payload and the serialized `Response` exceeds `max_line_bytes`, the Server falls back to Section 3.3 (`error.code = "internal"`).
 4. **Envelope headroom**: Servers SHOULD cap effective `max_bytes` below `max_line_bytes` (leaving room for JSON framing and escaping overhead) so truncated responses never trigger `FrameTooLarge`.
+
+An operation MAY explicitly offer forward paging, for example through
+`params.mode = "forward"`. The cursor advances only over returned bytes or
+items. Here `truncated` indicates that another page remains. Report lost
+prefixes explicitly (for example `data.gap = true`). The reference helpers
+`slice_delta_forward` and `slice_json_items` reject future cursors and budgets
+too small for one complete character or item. A zero budget is unlimited.
+Keep byte, line and item cursors separate. Preserve the same snapshot or
+append-only order across pages.
 
 ### 8.1 Standard `WaitCondition` Encoding
 
@@ -423,6 +433,67 @@ Servers attaching an `EventBus` support built-in `"subscribe"` and `"unsubscribe
   - `denied`: rejected by server-configured `subscribe_auth(&Request, PeerCred)`.
   - `busy`: active subscriber capacity (`DEFAULT_MAX_SUBSCRIBERS = 64`) reached even after pruning closed subscribers.
 
+#### 10.1.1 Ordered replay
+
+Servers using `EventBus::with_history(n)` with positive capacity keep the last
+`n` published events in memory, including events published without subscribers.
+The bus assigns every event its own increasing `seq`, overriding any provided
+sequence. Publisher-defined resource cursors remain intact.
+
+```json
+{"op":"subscribe","params":{"topics":["review.*"],"epoch":"example"},"cursor":40}
+{"ok":true,"data":{"subscription_id":2,"topics":["review.*"],"epoch":"example","head":42,"replayed":1}}
+{"event":"review.ready","data":{},"seq":41}
+```
+
+Use a fresh dedicated connection. The request cursor is the last processed
+bus sequence. Omit it for live delivery only. Zero requests the entire stream
+if still retained. Supply the returned epoch on reconnect so that a new bus
+with overlapping sequence numbers can detect a reset. Without an epoch a
+cursor is interpreted in the current bus lifetime.
+
+After authorization, registration and snapshot selection occur atomically.
+The acknowledgement precedes exactly `replayed` matching frames with sequences
+in `(cursor, head]`, followed by matching live frames above `head`. Sequence
+gaps from filtering are normal. Save the epoch and sequence after processing
+each frame. Advance to `head` only after consuming the entire snapshot.
+On interruption reconnect with the last processed checkpoint. Use idempotent
+consumers since a crash before saving can repeat delivery.
+
+An expired or future cursor, mismatched epoch, replay on an already subscribed
+connection, or replay on a bus without history returns `invalid_request`.
+Reconcile with application state before starting over. Older servers may ignore
+a cursor. Clients requiring replay must verify the acknowledgement fields.
+The Rust helpers `Session::subscribe_from` and `Hub::subscribe_from` check them.
+Keep frames within the negotiated line limit. The replay write budget defaults
+to the bus publish timeout. Unix sockets also enforce write timeouts.
+
+#### 10.1.2 Coordination profile
+
+The optional [agent coordination service](agents.md) uses this subscription
+contract. With durable storage it restores the bus epoch, sequence and retained
+events from the same checkpoint as application state. Clients can obtain a
+consistent starting sequence using `agent.snapshot`. The [design notes](coordination-design.md)
+describe recovery, access scope and timeouts.
+
+#### 10.1.3 Optional delivery policies
+
+`EventBus::with_event_filter` receives the peer, subscribe request and event.
+A false result skips that event. The replay count includes only visible
+events. The server rechecks permissions before queued and replay writes.
+If access changes during replay and the advertised count can no longer be
+fulfilled, the server disconnects. Resume from the last processed sequence.
+Global sequence gaps and the head can reveal activity on other resources.
+Use separate buses when that metadata is sensitive. Direct in-process
+subscriptions without a peer and request cannot receive filtered events.
+
+With `with_delivery_queue(n)` enabled, `publish_latest(topic, key, data)`
+replaces pending state for the same topic and key in each session. Include
+the resource scope in the key. Replacement goes to the back of the queue.
+History retains every publication up to its configured limit. Synchronous
+delivery sends every event. Use ordinary `publish` for questions, approvals
+and other transitions that must remain distinct.
+
 ### 10.2 `unsubscribe`
 
 - Request (single subscription):
@@ -494,7 +565,19 @@ Evaluation rules:
 
 ## 12. Multi-Service Hub & Retry Semantics
 
-A `Hub` manages multiple local `tieline/1` services for an agent harness:
+The optional `idempotency_key` identifies one logical request across
+connections. Clients MUST verify that the operation supports deduplication
+before relying on it. Older servers may ignore the field. The key alone
+never changes the Hub's automatic retry policy.
+
+The reference `IdempotencyCache` accepts nonblank keys up to 256 UTF-8 bytes.
+Handlers authorize every attempt and supply a trusted identity and target
+scope. Reusing the key in that scope with a different operation, params,
+cursor or byte budget returns `invalid_request`. In-flight duplicates and
+new keys at capacity receive `busy`. Completed responses, including errors,
+are reused with the current request ID. Streaming frames are not repeated.
+The retention window starts at completion and ends on TTL expiry or cache
+loss, including restart. Expired entries are reclaimed lazily.
 
 ### 12.1 Session Pooling & Safe Reconnect/Retry
 
@@ -540,7 +623,7 @@ Instead of exposing one MCP tool per underlying operation, the bridge projects a
 All tools share the same compact input schema:
 
 - Required: `service` (`string`), `op` (`string`)
-- Optional: `params` (`object`), `cursor` (`integer`), `max_bytes` (`integer`), `timeout_ms` (`integer`, clamped to `600000`)
+- Optional: `idempotency_key` (`string`), `params` (`object`), `cursor` (`integer`), `max_bytes` (`integer`), `timeout_ms` (`integer`, clamped to `600000`)
 
 The Hub's combined `compact_instructions()` SHOULD be embedded in both `initialize.result.instructions` and the tool descriptions returned by `tools/list`.
 

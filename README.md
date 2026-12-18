@@ -7,7 +7,8 @@
 
 A fast, zero-bloat, capability-scoped local NDJSON IPC protocol for tools and AI agent harnesses (terminals, editors, daemons, dev servers).
 
-See the full RFC-style protocol specification in [docs/tieline-1.md](docs/tieline-1.md).
+See the [protocol specification](docs/tieline-1.md), [coordination operations](docs/operations.md)
+and [roadmap in Spanish](ROADMAP.md).
 
 ## Why `tieline/1` instead of MCP for local tools?
 
@@ -31,6 +32,40 @@ With the optional zero-dependency MCP compatibility bridge (`tieline_read` / `ti
 ```bash
 cargo add tieline --features mcp-bridge
 ```
+
+## Optional server helpers
+
+These APIs work with the default features. See the [wire contract](docs/tieline-1.md)
+for cursor units, filtering, replay and retry limits.
+
+| Goal | API |
+| --- | --- |
+| Limit event visibility per resource | `EventBus::with_event_filter` alongside `with_subscribe_auth` |
+| Collapse pending state updates | `with_delivery_queue(64)` and `publish_latest(topic, resource_id, data)` |
+| Read every retained page | `slice_delta_forward` for UTF-8 bytes and `slice_json_items` for JSON arrays |
+| Wait for shared state | `WaitContext::park` with a mutex and condition variable |
+| Retry a supported write | `Request::with_idempotency_key` and a shared `IdempotencyCache` |
+
+Create the cache once per server. Inside the handler, check authorization on
+every attempt before looking up the key. Derive the scope from the verified
+principal and resolved resource. Avoid caching sensitive responses across
+different permission levels.
+
+```rust
+let cache = IdempotencyCache::new(1024, Duration::from_secs(60));
+Server::bind_with_peer(config, move |req, peer| {
+    let scope = match authorize_and_resolve(peer, &req) {
+        Ok(scope) => scope,
+        Err(denial) => return denial,
+    };
+    cache.execute(&scope, &req, || handle_write(&req))
+})
+```
+
+The example uses application-provided authorization and write handlers.
+For a complete socket test see [helpers.rs](tests/helpers.rs). Existing
+`Request::new` calls keep their wire format. Rust struct literals need
+`idempotency_key: None` when upgrading.
 
 ## Wire Format (`tieline/1`)
 
@@ -101,6 +136,26 @@ let resp = hub.call_with_auth("edda", &Request::new("list", json!({})), |_svc, _
 });
 assert!(resp.ok);
 ```
+
+### Resumable subscriptions and agent coordination
+
+Attach `EventBus::with_history(512)` to retain the last 512 events in memory.
+Use `Session::subscribe_from` or `Hub::subscribe_from` to resume from a saved
+sequence and epoch. See [ordered replay](docs/tieline-1.md#1011-ordered-replay)
+and the [listener example](examples/listen.rs).
+
+Use `agents` for authenticated inboxes, task handoff, compound waits, expiring
+leases, capability discovery and chunked context reads. Enable `persistence`
+to keep the coordination state and replay window across restarts.
+
+```sh
+cargo build --features persistence
+python3 -B sdk/smoke.py
+```
+
+The smoke test uses Python, Node.js 24 and the Rust CLI to transfer a task
+across two forced service restarts. See the [coordination guide](docs/agents.md),
+[design notes](docs/coordination-design.md) and [client examples](sdk/README.md).
 
 ### Optional MCP Bridge (`feature = "mcp-bridge"`)
 Project every discovered `tieline/1` service behind compact MCP JSON-RPC 2.0 meta-tools (`tieline_read` / `tieline_write`) over stdio—ideal for sandboxed agents that only speak MCP:

@@ -12,21 +12,28 @@
 //! - **Multi-service [`Hub`]** router + optional **`mcp-bridge`** feature (`tieline_read` / `tieline_write`).
 //! - **Topic-filtered pub-sub [`EventBus`]** (`subscribe` / `unsubscribe` + push [`Event`] fan-out).
 
+#[cfg(feature = "agents")]
+pub mod agents;
 pub mod hub;
+mod idempotency;
+pub use idempotency::IdempotencyCache;
 #[cfg(feature = "mcp-bridge")]
 pub mod mcp_bridge;
 pub mod protocol;
 pub mod pubsub;
 pub mod transport;
+mod wait;
+pub use wait::WaitContext;
 
 pub use hub::{Hub, HubService};
 pub use protocol::{
-    CapabilityScope, DeltaSlice, ErrorCode, ErrorInfo, Event, Grant, GrantTable, Manifest,
-    OpEffect, OpSpec, Request, Response, StreamFrame, WaitCondition, slice_delta_lines,
-    unix_now_secs,
+    CapabilityScope, DeltaSlice, ErrorCode, ErrorInfo, Event, ForwardPage, Grant, GrantTable,
+    Manifest, OpEffect, OpSpec, Request, Response, StreamFrame, WaitCondition, slice_delta_forward,
+    slice_delta_lines, slice_json_items, unix_now_secs,
 };
 pub use pubsub::{
-    DEFAULT_MAX_SUBSCRIBERS, DEFAULT_PUBLISH_TIMEOUT, EventBus, Subscription, topic_matches,
+    DEFAULT_MAX_SUBSCRIBERS, DEFAULT_PUBLISH_TIMEOUT, EventBus, ReplaySubscription, Subscription,
+    topic_matches,
 };
 #[cfg(unix)]
 pub use transport::verify_peer_credentials;

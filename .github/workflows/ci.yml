@@ -44,6 +44,21 @@ jobs:
       - name: Test (all features)
         run: cargo test --all-features
 
+      - uses: actions/setup-node@v4
+        if: matrix.os == 'ubuntu-latest'
+        with:
+          node-version: 24
+
+      - name: Verify client interoperability and restart recovery
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          npm --prefix sdk/typescript ci --ignore-scripts
+          npm --prefix sdk/typescript run build
+          cargo build --features persistence
+          python3 -B sdk/smoke.py
+          timeout 45 python3 -B sdk/conformance.py
+          timeout 60 python3 -B sdk/check_workflows.py
+
       - name: Build docs
         if: matrix.os == 'ubuntu-latest'
         run: cargo doc --no-deps --all-features

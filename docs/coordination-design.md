@@ -1,0 +1,51 @@
+# Resumable coordination design
+
+## Invariants
+
+A logical identity belongs to one session. The host resolves credentials on
+each request. Reconnecting with another process keeps access to the same inbox.
+Only a task owner can propose a transfer. Acceptance checks the task revision
+again and moves ownership in the same commit. A stale offer cannot overwrite
+newer work. Context belongs to the two participants. Shared resource references
+are opaque keys, never filesystem paths.
+
+Coordination runs above the existing NDJSON transport. Keep related
+operations in one optional agents service so a transfer can atomically update
+tasks, leases and inboxes. Disk storage is an additional feature. Keep the
+default library free of a database, async runtime and new dependencies.
+
+## Commit and recovery
+
+Serialize mutations and assign a global notification sequence under the same
+lock. In durable mode a single writer appends a synced NDJSON transaction
+with a sequence, epoch, session patches, new events and replay window length.
+Append-only text updates store the added suffix. A checkpoint syncs a temporary
+file, atomically replaces the previous snapshot, then truncates the journal.
+Restarts skip transactions already included in the checkpoint. Only a final
+line missing its newline is ignored. A structurally invalid complete entry or
+sequence gap stops recovery. A valid but maliciously modified file cannot be
+detected reliably. Use a trusted directory.
+
+The runtime tracks changes to keys in the affected session. It records scalar
+counters separately and rebuilds per-sender quotas on recovery. Acknowledgements
+only update receipt fields. Resource appends only write the new UTF-8 suffix
+and metadata. Full snapshots still serialize all sessions and the retained
+notification tail. Timer-driven commits can affect multiple sessions.
+Journal entries retain the same patch format and sync before acknowledgement.
+A storage failure requires recovery before any further application requests.
+
+The delivery queue holds up to 64 events per subscribed connection. A full queue disconnects
+that subscriber. Queued frames are authorized again before sending.
+
+Resume by subscribing from the snapshot watermark with its epoch. A concurrent
+change either appears in the snapshot or is eligible for replay. If the window
+expires, resnapshot. Consumers must tolerate duplicates after ambiguous failures.
+Use the same message and offer IDs when retrying.
+
+## Time and contention
+
+Use a monotonic deadline for waits. A condition variable wakes waiters on state
+changes. Bounded cancellation checks handle peer disconnects. Leases and
+registrations use UTC expiry so a daemon restart cannot extend their original
+deadline. A new acquisition gets a fresh fencing number. File editors must
+cooperate and check the number. The protocol cannot lock arbitrary local files.

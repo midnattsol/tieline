@@ -120,6 +120,14 @@ impl EventSender {
         self.closed.store(true, Ordering::Release);
     }
 
+    pub(crate) fn disconnect(&self) {
+        self.mark_closed();
+        #[cfg(unix)]
+        if let Some((_, stream)) = &self.peer_stream {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
     pub(crate) fn same_session(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.writer, &other.writer)
     }
@@ -146,6 +154,9 @@ impl EventSender {
             .writer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.closed.load(Ordering::Acquire) {
+            return Err(io::Error::from(io::ErrorKind::BrokenPipe).into());
+        }
         #[cfg(unix)]
         if let (Some(override_dur), Some((_, stream))) = (timeout, &self.peer_stream) {
             let _ = stream.set_write_timeout(Some(override_dur));
@@ -235,6 +246,7 @@ pub struct Server {
     pub(super) latest_symlink: Option<PathBuf>,
     pub(super) shutdown: Arc<AtomicBool>,
     pub(super) event_bus: Option<EventBus>,
+    pub(crate) managed_bus: bool,
 }
 
 impl Server {
@@ -245,7 +257,18 @@ impl Server {
 
     /// Returns the attached [`EventBus`], if configured via [`ServerConfig::with_event_bus`].
     pub fn event_bus(&self) -> Option<&EventBus> {
-        self.event_bus.as_ref()
+        if self.managed_bus {
+            None
+        } else {
+            self.event_bus.as_ref()
+        }
+    }
+
+    /// Re-evaluate the authorization hook and disconnect revoked subscribers now.
+    pub fn revoke_unauthorized(&self) -> usize {
+        self.event_bus
+            .as_ref()
+            .map_or(0, EventBus::revoke_unauthorized)
     }
 
     /// Binds a local `tieline` server with a simple `Request -> Response` handler.
@@ -351,6 +374,7 @@ impl Server {
             socket_path: config.socket_path,
             latest_symlink: config.latest_symlink,
             shutdown,
+            managed_bus: false,
             event_bus,
         })
     }
@@ -566,50 +590,85 @@ fn handle_cancel_request(req: &Request, peer: PeerCred, in_flight: &InFlightMap)
 }
 
 #[cfg(any(unix, windows))]
-fn handle_pubsub_request(
+fn subscribe(
     req: &Request,
     peer: PeerCred,
     events: &EventSender,
     bus: &EventBus,
-) -> Option<Response> {
-    match req.op.as_str() {
-        "subscribe" => {
-            if let Err(reason) = bus.authorize_subscribe(req, peer) {
-                return Some(Response::err(ErrorCode::Denied, reason).with_id(req.id));
-            }
-            let topics: Vec<String> = req
-                .params
-                .get("topics")
-                .and_then(serde_json::Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(serde_json::Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let resp = match bus.subscribe(events, topics) {
-                Some(sub) => Response::ok(serde_json::json!({
-                    "subscription_id": sub.id,
-                    "topics": sub.topics,
-                })),
-                None => Response::err(ErrorCode::Busy, "too many active subscribers"),
-            };
-            Some(resp.with_id(req.id))
-        }
-        "unsubscribe" => {
-            let removed = match req
-                .params
-                .get("subscription_id")
-                .and_then(serde_json::Value::as_u64)
-            {
-                Some(id) => usize::from(bus.unsubscribe_for_sender(events, id)),
-                None => bus.unsubscribe_sender(events),
-            };
-            Some(Response::ok(serde_json::json!({ "removed": removed })).with_id(req.id))
-        }
-        _ => None,
+) -> Result<(), TransportError> {
+    if let Err(reason) = bus.authorize_subscribe(req, peer) {
+        return events.send_response(&Response::err(ErrorCode::Denied, reason).with_id(req.id));
     }
+    let topics = match req.params.get("topics") {
+        None => Vec::new(),
+        Some(value) => match serde_json::from_value::<Vec<String>>(value.clone()) {
+            Ok(t) => t,
+            Err(_) => {
+                return events.send_response(
+                    &Response::err(ErrorCode::InvalidRequest, "expected string topics")
+                        .with_id(req.id),
+                );
+            }
+        },
+    };
+    // Lock before registration so even an immediate live publish follows replay.
+    let mut writer = events
+        .writer
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (response, replay) = bus
+        .register(events, topics, req, peer)
+        .unwrap_or_else(|err| (err, vec![]));
+    let result = (|| {
+        write_bounded_frame(
+            &mut *writer,
+            &response.with_id(req.id),
+            events.max_line_bytes,
+        )?;
+        // Bound the time a live publisher can spend waiting for a slow replay.
+        let started = std::time::Instant::now();
+        let budget = bus.publish_timeout();
+        for event in replay {
+            if events.is_closed()
+                || bus.authorize_subscribe(req, peer).is_err()
+                || !bus.visible(peer, req, &event)
+            {
+                return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
+            }
+            let remaining = budget.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err(io::Error::from(io::ErrorKind::TimedOut).into());
+            }
+            #[cfg(unix)]
+            if let Some((_, stream)) = &events.peer_stream {
+                stream.set_write_timeout(Some(remaining))?;
+            }
+            write_bounded_frame(&mut *writer, &*event, events.max_line_bytes)?;
+        }
+        #[cfg(unix)]
+        if let Some((timeout, stream)) = &events.peer_stream {
+            stream.set_write_timeout(Some(*timeout))?;
+        }
+        Ok(())
+    })();
+    // Invalidate the sender before releasing the writer to queued live events.
+    if result.is_err() {
+        events.disconnect();
+    }
+    result
+}
+
+#[cfg(any(unix, windows))]
+fn unsubscribe(req: &Request, events: &EventSender, bus: &EventBus) -> Response {
+    let removed = match req
+        .params
+        .get("subscription_id")
+        .and_then(serde_json::Value::as_u64)
+    {
+        Some(id) => usize::from(bus.unsubscribe_for_sender(events, id)),
+        None => bus.unsubscribe_sender(events),
+    };
+    Response::ok(serde_json::json!({ "removed": removed })).with_id(req.id)
 }
 
 #[cfg(any(unix, windows))]
@@ -637,10 +696,17 @@ pub(super) fn handle_stream_loop<R, F>(
                 let resp = match serde_json::from_str::<Request>(&line) {
                     Ok(req) if req.op == "cancel" => handle_cancel_request(&req, peer, in_flight),
                     Ok(req) => {
-                        if let Some(resp) =
-                            event_bus.and_then(|bus| handle_pubsub_request(&req, peer, events, bus))
+                        if let Some(bus) = event_bus
+                            && req.op == "subscribe"
                         {
-                            resp
+                            if subscribe(&req, peer, events, bus).is_err() {
+                                break;
+                            }
+                            continue;
+                        } else if let Some(bus) = event_bus
+                            && req.op == "unsubscribe"
+                        {
+                            unsubscribe(&req, events, bus)
                         } else {
                             let req_id = req.id;
                             let token = CancelToken::default();

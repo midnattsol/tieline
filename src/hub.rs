@@ -280,19 +280,39 @@ impl Hub {
         service: &str,
         topics: &[&str],
     ) -> Result<(Session, u64), TransportError> {
-        let Some(path) = self.socket_for(service) else {
-            return Err(TransportError::Io(io::Error::new(
+        let (mut session, token) = self.subscription_session(service)?;
+        let sub_id = session.subscribe_with_token(topics, token.as_deref())?;
+        Ok((session, sub_id))
+    }
+
+    /// Opens a dedicated session and resumes an ordered subscription using the socket token.
+    pub fn subscribe_from(
+        &self,
+        service: &str,
+        topics: &[&str],
+        cursor: u64,
+        epoch: Option<&str>,
+    ) -> Result<(Session, crate::ReplaySubscription), TransportError> {
+        let (mut session, token) = self.subscription_session(service)?;
+        let sub = session.subscribe_from(topics, cursor, epoch, token.as_deref())?;
+        Ok((session, sub))
+    }
+
+    fn subscription_session(
+        &self,
+        service: &str,
+    ) -> Result<(Session, Option<String>), TransportError> {
+        let path = self.socket_for(service).ok_or_else(|| {
+            io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("tieline service '{service}' not found"),
-            )));
-        };
-        let mut session = Client::new(&path)
+            )
+        })?;
+        let session = Client::new(&path)
             .with_timeout(self.timeout)
             .with_max_line_bytes(self.max_line_bytes)
             .connect_session()?;
-        let token = self.socket_token(&path);
-        let sub_id = session.subscribe_with_token(topics, token.as_deref())?;
-        Ok((session, sub_id))
+        Ok((session, self.socket_token(&path)))
     }
 
     /// Generates combined compact LLM instructions for all discovered services (~70 tokens each).
