@@ -45,6 +45,7 @@ fn coordination() {
         )
         .ok
     );
+    verify_projection(&c);
     let id = json!({"id":"q"});
     for token in ["foreign", "other", "bad"] {
         assert!(!send(token, "agent.ack", id.clone()).ok);
@@ -167,4 +168,24 @@ fn bind(path: &std::path::Path) -> tieline::Server {
         })
     })
     .unwrap()
+}
+
+fn verify_projection(c: &Client) {
+    let catalog = tieline::Manifest::from_description(
+        c.call(&Request::new("describe", json!({})))
+            .unwrap()
+            .data
+            .unwrap(),
+    )
+    .unwrap();
+    catalog.validate().unwrap();
+    let caps = catalog.capabilities().unwrap().unwrap();
+    assert!(caps.replay && caps.projection.contains(&"agent.get".to_string()));
+    let projection = json!({"id":"q","fields":["receipt"]});
+    let result = call(c, "lead", "agent.get", projection.clone())
+        .data
+        .unwrap();
+    assert!(result.get("message").is_none());
+    assert_eq!(result["receipt"]["id"], "q");
+    assert!(!call(c, "other", "agent.get", projection).ok);
 }

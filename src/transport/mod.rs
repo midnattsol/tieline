@@ -24,6 +24,8 @@ pub use discovery::{
 pub use framing::{read_bounded_line, write_bounded_frame, write_frame};
 pub use server::{CancelToken, EventSender, Server, ServerConfig};
 
+pub(crate) const DEFAULT_CLIENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Default maximum NDJSON line size (256 KiB).
 pub const DEFAULT_MAX_LINE_BYTES: usize = 256 * 1024;
 /// Default maximum concurrent client connections.

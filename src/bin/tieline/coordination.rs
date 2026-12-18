@@ -1,14 +1,14 @@
-//! Run a checkpointed coordination service or call any Tieline endpoint.
-use serde::Deserialize;
+//! Coordination client commands and optional persistent server.
+use super::{Result, USAGE};
 use serde_json::{Value, json};
-use std::{
-    env,
-    io::{self, Write},
-    time::Duration,
-};
-use tieline::{CapabilityScope, Client, Grant, Request, ServerConfig, agents};
-
-#[derive(Deserialize)]
+#[cfg(feature = "persistence")]
+use std::io::Write;
+use std::{env, io};
+#[cfg(feature = "persistence")]
+use tieline::{CapabilityScope, Grant, ServerConfig, agents};
+use tieline::{Client, Request};
+#[cfg(feature = "persistence")]
+#[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Credential {
     session_id: String,
@@ -16,8 +16,7 @@ struct Credential {
     token: String,
 }
 
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-
+#[cfg(feature = "persistence")]
 fn serve(socket: String, dir: String) -> Result<()> {
     let entries: Vec<Credential> = serde_json::from_reader(io::stdin().lock())?;
     let mut identities: Vec<(Grant, agents::Identity)> = Vec::new();
@@ -97,15 +96,8 @@ fn trace(socket: &str, session: &str) -> Result<()> {
     }
 }
 
-fn main() -> Result<()> {
-    let args: Vec<_> = env::args().skip(1).collect();
-    let token = env::var("TIELINE_TOKEN").ok();
-    const USAGE: &str = concat!(
-        "usage: tieline serve SOCKET DIRECTORY < credentials.json | ",
-        "call SOCKET < request.json | listen SOCKET TOPIC [CURSOR EPOCH] | ",
-        "trace SOCKET SESSION | capsule export SOCKET SESSION TASK | capsule import SOCKET SESSION"
-    );
-    match args.as_slice() {
+pub(super) fn run(args: &[String]) -> Result<()> {
+    match args {
         [cmd, socket, session] if cmd == "trace" => trace(socket, session),
         [cmd, action, socket, session, task] if cmd == "capsule" && action == "export" => {
             println!(
@@ -134,41 +126,8 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
+        #[cfg(feature = "persistence")]
         [cmd, socket, dir] if cmd == "serve" => serve(socket.clone(), dir.clone()),
-        [cmd, socket] if cmd == "call" => {
-            let mut req: Request = serde_json::from_reader(io::stdin().lock())?;
-            if token.is_some() {
-                req.token = token;
-            }
-            let timeout = Duration::from_millis(req.timeout_ms.unwrap_or(30000).min(600000) + 2000);
-            let result = Client::new(socket).with_timeout(timeout).call(&req)?;
-            println!("{}", serde_json::to_string(&result)?);
-            if !result.ok {
-                std::process::exit(1);
-            }
-            Ok(())
-        }
-        [cmd, socket, topic, rest @ ..] if cmd == "listen" => {
-            let (cursor, epoch) = match rest {
-                [] => (0, None),
-                [n, epoch] => (n.parse()?, Some(epoch.as_str())),
-                _ => return Err("expected cursor and epoch".into()),
-            };
-            let mut output = io::stdout().lock();
-            Client::new(socket).follow(
-                &[topic],
-                cursor,
-                epoch,
-                token.as_deref(),
-                |epoch, event| {
-                    let frame = json!({"epoch":epoch,"frame":event});
-                    writeln!(output, "{frame}")?;
-                    output.flush()?;
-                    Ok(true)
-                },
-            )?;
-            Ok(())
-        }
         _ => Err(USAGE.into()),
     }
 }

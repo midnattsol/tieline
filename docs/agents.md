@@ -1,5 +1,12 @@
 # Agent coordination
 
+The coordination service advertises transport support in
+`describe.manifest.metadata.capabilities`. The optional [field selection](tieline-1.md#75-field-selection)
+on `agent.get`, `task.get` and `agent.snapshot` runs after access checks.
+For example, `{"op":"agent.get","params":{"session_id":"project","id":"q","fields":["receipt"]}}`
+requests only a message receipt. The service-specific `hello` remains available.
+
+
 See also [durable jobs, capsules, mailbox, Git and tracing](operations.md).
 
 Enable `agents` to run a dedicated local coordination service. The host supplies

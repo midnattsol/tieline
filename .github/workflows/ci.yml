@@ -28,6 +28,25 @@ jobs:
       - name: Cache Cargo registry & target
         uses: Swatinem/rust-cache@v2
 
+      - name: Limit source and documentation files to 600 lines
+        if: matrix.os == 'ubuntu-latest'
+        shell: python
+        run: |
+          import os, pathlib, subprocess
+          oversized = []
+          for name in subprocess.check_output(["git", "ls-files", "-z"]).split(b"\0"):
+              if not name:
+                  continue
+              path = pathlib.Path(os.fsdecode(name))
+              data = path.read_bytes()
+              if b"\0" in data:
+                  continue
+              count = len(data.splitlines())
+              if count > 600:
+                  oversized.append(f"{path} ({count} lines)")
+          if oversized:
+              raise SystemExit("\n".join(oversized))
+
       - name: Check formatting
         if: matrix.os == 'ubuntu-latest'
         run: cargo fmt --all -- --check

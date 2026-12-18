@@ -73,7 +73,7 @@ impl Hub {
             socket_tokens: RwLock::new(HashMap::new()),
             discovery_dir: RwLock::new(None),
             sessions: Mutex::new(HashMap::new()),
-            timeout: Duration::from_secs(30),
+            timeout: crate::transport::DEFAULT_CLIENT_TIMEOUT,
             max_line_bytes: DEFAULT_MAX_LINE_BYTES,
         }
     }
@@ -259,16 +259,14 @@ impl Hub {
 
     /// Opens a fresh unpooled [`Session`] directly to `service`.
     pub fn open_session(&self, service: &str) -> Result<Session, TransportError> {
-        let Some(path) = self.socket_for(service) else {
-            return Err(TransportError::Io(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("tieline service '{service}' not found"),
-            )));
-        };
+        self.subscription_session(service)
+            .map(|(session, _)| session)
+    }
+
+    fn client(&self, path: &Path) -> Client {
         Client::new(path)
             .with_timeout(self.timeout)
             .with_max_line_bytes(self.max_line_bytes)
-            .connect_session()
     }
 
     /// Opens a dedicated unpooled [`Session`] to `service` and subscribes to `topics`.
@@ -308,10 +306,7 @@ impl Hub {
                 format!("tieline service '{service}' not found"),
             )
         })?;
-        let session = Client::new(&path)
-            .with_timeout(self.timeout)
-            .with_max_line_bytes(self.max_line_bytes)
-            .connect_session()?;
+        let session = self.client(&path).connect_session()?;
         Ok((session, self.socket_token(&path)))
     }
 
@@ -383,7 +378,16 @@ impl Hub {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(path);
-        if let Some(mut session) = cached {
+        let mut pooled = cached;
+        loop {
+            let from_pool = pooled.is_some();
+            let mut session = match pooled.take() {
+                Some(session) => session,
+                None => match self.client(path).connect_session() {
+                    Ok(session) => session,
+                    Err(e) => return transport_error_response(req.id, &e),
+                },
+            };
             match session.call_with_events_split(
                 effective_req.as_ref(),
                 max_total_timeout,
@@ -396,35 +400,10 @@ impl Hub {
                         .insert(path.clone(), session);
                     return resp;
                 }
-                Err((true, _)) => {}
-                Err((false, err)) if !retryable => {
-                    return transport_error_response(req.id, &err);
-                }
-                Err((false, _)) => {}
+                // Retry a stale pooled connection once, preserving the write safety boundary.
+                Err((before_send, _)) if from_pool && (before_send || retryable) => continue,
+                Err((_, err)) => return transport_error_response(req.id, &err),
             }
-        }
-
-        let client = Client::new(path)
-            .with_timeout(self.timeout)
-            .with_max_line_bytes(self.max_line_bytes);
-        match client.connect_session() {
-            Ok(mut session) => {
-                match session.call_with_events_split(
-                    effective_req.as_ref(),
-                    max_total_timeout,
-                    &mut on_event,
-                ) {
-                    Ok(resp) => {
-                        self.sessions
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .insert(path.clone(), session);
-                        resp
-                    }
-                    Err((_, e)) => transport_error_response(req.id, &e),
-                }
-            }
-            Err(e) => transport_error_response(req.id, &e),
         }
     }
 
@@ -437,9 +416,7 @@ impl Hub {
                 format!("tieline service '{service}' not found"),
             );
         };
-        let client = Client::new(&svc.endpoint.socket_path)
-            .with_timeout(self.timeout)
-            .with_max_line_bytes(self.max_line_bytes);
+        let client = self.client(&svc.endpoint.socket_path);
         match client.cancel(target_id) {
             Ok(resp) => resp,
             Err(e) => transport_error_response(None, &e),
@@ -488,9 +465,9 @@ impl Hub {
     }
 
     fn fetch_manifest(&self, endpoint: &ServiceEndpoint) -> Option<Manifest> {
-        let client = Client::new(&endpoint.socket_path)
-            .with_timeout(self.timeout.min(Duration::from_secs(2)))
-            .with_max_line_bytes(self.max_line_bytes);
+        let client = self
+            .client(&endpoint.socket_path)
+            .with_timeout(self.timeout.min(Duration::from_secs(2)));
         let mut req = Request::new("describe", json!({}));
         if let Some(tok) = self.socket_token(&endpoint.socket_path) {
             req = req.with_token(tok);
@@ -499,14 +476,7 @@ impl Hub {
         if !resp.ok {
             return None;
         }
-        let data = resp.data?;
-        // Support both `{ "manifest": { ... } }` (Edda style) and direct `Manifest` JSON.
-        if let Some(m) = data.get("manifest")
-            && let Ok(parsed) = serde_json::from_value::<Manifest>(m.clone())
-        {
-            return Some(parsed);
-        }
-        serde_json::from_value::<Manifest>(data).ok()
+        Manifest::from_description(resp.data?).ok()
     }
 }
 

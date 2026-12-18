@@ -1,0 +1,232 @@
+//! Generic inspector and bounded, read-only interoperability probes.
+use super::Result;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use tieline::{Client, Manifest, Request, Response, discover_services};
+
+pub(super) fn resolve(target: &str) -> Result<PathBuf> {
+    let path = Path::new(target);
+    if path.components().count() > 1
+        || target.ends_with(".sock")
+        || (path.exists() && !path.is_dir())
+    {
+        return Ok(path.into());
+    }
+    let mut matches = discover_services().into_iter().filter(|e| {
+        e.tool == target
+            || e.pid
+                .is_some_and(|pid| format!("{}@{pid}", e.tool) == target)
+    });
+    let endpoint = matches
+        .next()
+        .ok_or("unknown service, specify a socket path")?;
+    if matches.next().is_some() {
+        return Err("ambiguous service, specify tool@pid or a path".into());
+    }
+    Ok(endpoint.socket_path)
+}
+
+pub(super) fn discover(doctor: bool) -> Result<()> {
+    let mut failed = false;
+    for service in discover_services() {
+        let mut row = json!({"tool":service.tool,"pid":service.pid,"socket":service.socket_path});
+        if doctor {
+            // Never forward an ambient credential to all discovered services.
+            match describe(&service.socket_path, None, false, None, false) {
+                Ok(report) => row["report"] = report,
+                Err(err) => {
+                    failed = true;
+                    row["error"] = json!(err.to_string());
+                }
+            }
+        }
+        println!("{row}");
+    }
+    if failed {
+        return Err("one or more services failed diagnostics".into());
+    }
+    Ok(())
+}
+
+fn read_description(response: Response) -> Result<Manifest> {
+    if !response.ok || response.error.is_some() {
+        return Err("describe failed".into());
+    }
+
+    let manifest = Manifest::from_description(response.data.ok_or("empty describe")?)?;
+    manifest.validate()?;
+    Ok(manifest)
+}
+
+pub(super) fn run(cmd: &str, args: &[String], token: Option<&str>) -> Result<()> {
+    let (target, mut rest) = match args {
+        [flag, path, tail @ ..] if flag == "--socket" => (PathBuf::from(path), tail),
+        [name, tail @ ..] => (resolve(name)?, tail),
+        _ => return Err(super::USAGE.into()),
+    };
+    let mut topic = None;
+    let mut probe = false;
+    while !rest.is_empty() {
+        rest = match rest {
+            [flag, value, tail @ ..] if flag == "--topic" && topic.is_none() && cmd == "check" => {
+                topic = Some(value.as_str());
+                tail
+            }
+            [flag, tail @ ..] if flag == "--probe-limit" && !probe && cmd == "check" => {
+                probe = true;
+                tail
+            }
+            _ => return Err(super::USAGE.into()),
+        };
+    }
+    let report = describe(&target, token, cmd == "check", topic, probe)?;
+    println!("{report}");
+    Ok(())
+}
+
+fn describe(
+    path: &Path,
+    token: Option<&str>,
+    check: bool,
+    topic: Option<&str>,
+    probe: bool,
+) -> Result<Value> {
+    let start = Instant::now();
+    let client = Client::new(path).with_timeout(Duration::from_secs(3));
+    let mut session = client.connect_session()?;
+    let mut request = Request::new("describe", json!({})).with_id(1);
+    request.token = token.map(str::to_owned);
+    let manifest = read_description(session.call(&request)?)?;
+    let bytes = session.last_frame_bytes();
+    let latency = start.elapsed().as_micros();
+    let advertised = manifest.capabilities()?;
+    let caps = advertised.clone().unwrap_or_default();
+    if caps.max_frame_bytes.is_some_and(|limit| bytes > limit) {
+        return Err("describe exceeds advertised frame limit".into());
+    }
+    let mut report = json!({"tool":manifest.tool,"version":manifest.version,"protocol":manifest.protocol,
+        "operations":manifest.ops.len(),"describe_us":latency,"response_bytes":bytes,
+        "capabilities":advertised});
+    if check {
+        let completed_id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos() as u64
+            % (1 << 52);
+        let second = read_description(session.call(&request.with_id(completed_id))?)?;
+        if second.tool != manifest.tool || second.version != manifest.version {
+            return Err("inconsistent service identity".into());
+        }
+        let mut passed = vec!["manifest", "request_ids", "persistent_session"];
+        if caps.max_frame_bytes.is_some() {
+            passed.push("describe_fits_limit");
+        }
+        if caps.cancellation {
+            // No outstanding request on this process. Probe the unknown-target case.
+            let mut cancel = Request::cancel(completed_id).with_id(3);
+            cancel.token = token.map(str::to_owned);
+            let r = session.call(&cancel)?;
+            if !r.ok || r.data.as_ref().and_then(|d| d["cancelled"].as_bool()) != Some(false) {
+                return Err("invalid unknown-target cancellation reply".into());
+            }
+            passed.push("cancel_unknown_target");
+        }
+        drop(session);
+        if probe {
+            probe_limit(
+                &client,
+                caps.max_frame_bytes.ok_or("no advertised frame limit")?,
+                token,
+            )?;
+            passed.push("oversized_request_rejected");
+        }
+        if let Some(topic) = topic {
+            let resumed = subscription(&client, topic, token, caps.replay)?;
+            passed.push("subscription_lifecycle");
+            if resumed {
+                passed.push("resume_from_head");
+            }
+        }
+        report["passed"] = json!(passed);
+    }
+    Ok(report)
+}
+
+fn subscription(client: &Client, topic: &str, token: Option<&str>, replay: bool) -> Result<bool> {
+    if topic.trim().is_empty() {
+        return Err("expected nonempty topic".into());
+    }
+    let mut session = client.connect_session()?;
+    let mut req = Request::new("subscribe", json!({"topics":[topic]})).with_id(4);
+    req.token = token.map(str::to_owned);
+    let reply = session.call(&req)?;
+    if !reply.ok {
+        return Err("subscription refused".into());
+    }
+    let data = reply.data.ok_or("empty subscription")?;
+    let id = data["subscription_id"]
+        .as_u64()
+        .ok_or("missing subscription id")?;
+    if session.unsubscribe(Some(id))? != 1 || session.unsubscribe(Some(id))? != 0 {
+        return Err("invalid unsubscribe count".into());
+    }
+    drop(session);
+    let replay = replay || data.get("epoch").is_some();
+    if replay {
+        let ack: tieline::ReplaySubscription = serde_json::from_value(data)?;
+        if ack.replayed != 0 || ack.epoch.is_empty() {
+            return Err("invalid live replay metadata".into());
+        }
+        let mut resumed = client.connect_session()?;
+        let next = resumed.subscribe_from(&[topic], ack.head, Some(&ack.epoch), token)?;
+        if next.epoch != ack.epoch
+            || next.head < ack.head
+            || next.replayed as u64 > next.head - ack.head
+        {
+            return Err("invalid resumed cursor".into());
+        }
+        let mut seq = ack.head;
+        let start = Instant::now();
+        for _ in 0..next.replayed {
+            let left = Duration::from_secs(3).saturating_sub(start.elapsed());
+            if left.is_zero() {
+                return Err("replay timeout".into());
+            }
+            let e = resumed
+                .read_event_timeout(left)?
+                .ok_or("incomplete replay")?;
+            let n = e.seq.ok_or("missing replay sequence")?;
+            if !tieline::topic_matches(topic, &e.event) || n <= seq || n > next.head {
+                return Err("invalid replay frame".into());
+            }
+            seq = n;
+        }
+    }
+    Ok(replay)
+}
+
+// Explicit isolated fixture probe. A separate connection may be closed by the peer.
+fn probe_limit(client: &Client, limit: usize, token: Option<&str>) -> Result<()> {
+    if limit > 1024 * 1024 {
+        return Err("probe limited to 1 MiB frames".into());
+    }
+    let mut req = Request::new("describe", json!({"pad":""}));
+    req.token = token.map(str::to_owned);
+    let extra = limit
+        .checked_sub(serde_json::to_vec(&req)?.len())
+        .ok_or("frame limit too small")?;
+    req.params["pad"] = Value::String("x".repeat(extra));
+    if !client.call(&req)?.ok {
+        return Err("server rejected padded describe at the advertised limit".into());
+    }
+    req.params["pad"] = Value::String("x".repeat(extra + 1));
+    let response = client.call(&req)?;
+    if response.ok
+        || response
+            .error
+            .is_none_or(|e| e.code != tieline::ErrorCode::InvalidRequest)
+    {
+        return Err("expected invalid_request for oversized frame".into());
+    }
+    Ok(())
+}

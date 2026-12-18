@@ -10,6 +10,21 @@ use std::os::unix::net::UnixStream;
 #[cfg(unix)]
 use super::{PeerCred, TransportError};
 
+fn socket_identity(path: &Path) -> Option<(&str, Option<u32>)> {
+    let stem = path.file_name()?.to_str()?.strip_suffix(".sock")?;
+    if stem == "latest" || stem.is_empty() {
+        return None;
+    }
+    if let Some((tool, pid)) = stem.rsplit_once('-')
+        && !tool.is_empty()
+        && !pid.is_empty()
+        && pid.bytes().all(|c| c.is_ascii_digit())
+    {
+        return Some((tool, pid.parse().ok()));
+    }
+    Some((stem, None))
+}
+
 /// Discovered live `tieline` service endpoint in the standard runtime directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceEndpoint {
@@ -147,20 +162,8 @@ pub fn discover_services_in(dir: &Path) -> Vec<ServiceEndpoint> {
     let mut out = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        let Some((tool, pid)) = socket_identity(&path) else {
             continue;
-        };
-        let Some(stem) = name.strip_suffix(".sock") else {
-            continue;
-        };
-        if stem == "latest" {
-            continue;
-        }
-        let (tool, pid) = match stem.rsplit_once('-') {
-            Some((t, p)) if !t.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
-                (t.to_owned(), p.parse::<u32>().ok())
-            }
-            _ => (stem.to_owned(), None),
         };
         #[cfg(unix)]
         {
@@ -176,7 +179,7 @@ pub fn discover_services_in(dir: &Path) -> Vec<ServiceEndpoint> {
             }
         }
         out.push(ServiceEndpoint {
-            tool,
+            tool: tool.to_owned(),
             pid,
             socket_path: path,
         });
@@ -212,19 +215,7 @@ pub fn prune_stale_sockets_in(dir: &Path) -> usize {
         let mut pruned = 0usize;
         for entry in entries.flatten() {
             let path = entry.path();
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            let Some(stem) = name.strip_suffix(".sock") else {
-                continue;
-            };
-            let Some((_, p)) = stem.rsplit_once('-') else {
-                continue;
-            };
-            if p.is_empty() || !p.chars().all(|c| c.is_ascii_digit()) {
-                continue;
-            }
-            let Ok(pid) = p.parse::<u32>() else {
+            let Some((_, Some(pid))) = socket_identity(&path) else {
                 continue;
             };
             let Ok(meta) = std::fs::symlink_metadata(&path) else {

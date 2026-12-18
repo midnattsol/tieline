@@ -4,6 +4,10 @@
 //! subscribe to topic patterns (exact names, `"*"`, or prefix wildcards like `"review.*"`) via the
 //! built-in `"subscribe"` / `"unsubscribe"` ops and receive asynchronous push [`Event`] frames.
 
+mod changes;
+mod publish;
+pub use changes::ChangePublisher;
+
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -137,6 +141,11 @@ impl EventBus {
     /// Creates an empty [`EventBus`] capped at `max_subscribers` concurrent subscriptions.
     pub fn with_max_subscribers(max_subscribers: usize) -> Self {
         Self::with_limits(max_subscribers, 0)
+    }
+
+    /// Whether this bus retains a replay window.
+    pub fn supports_replay(&self) -> bool {
+        self.inner.history.is_some()
     }
 
     /// Enables ordered replay of the last `capacity` events. Zero disables replay.
@@ -288,7 +297,7 @@ impl EventBus {
 
     /// Disconnects existing subscriptions whose authorization now fails.
     pub fn revoke_unauthorized(&self) -> usize {
-        let entries = self.inner.entries.lock().unwrap().clone();
+        let entries = self.entries().clone();
         let mut removed = 0;
         for entry in entries {
             if !self.allowed(&entry.auth) {
@@ -354,11 +363,7 @@ impl EventBus {
         auth: Option<Authorization>,
     ) -> Option<Subscription> {
         let normalized = normalize_topics(topics);
-        let mut entries = self
-            .inner
-            .entries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut entries = self.entries();
         entries.retain(|e| !e.sender.is_closed());
         if entries.len() >= self.inner.max_subscribers {
             return None;
@@ -447,49 +452,37 @@ impl EventBus {
         Ok((Response::ok(data), replay))
     }
 
-    /// Removes a single subscription by `id`. Returns `true` if it existed.
-    pub fn unsubscribe(&self, id: u64) -> bool {
-        let mut entries = self
-            .inner
+    fn entries(&self) -> std::sync::MutexGuard<'_, Vec<SubscriberEntry>> {
+        self.inner
             .entries
             .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let before = entries.len();
-        entries.retain(|e| e.id != id);
-        entries.len() != before
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Removes a single subscription by `id` only if it belongs to `sender`.
-    pub(crate) fn unsubscribe_for_sender(&self, sender: &EventSender, id: u64) -> bool {
-        let mut entries = self
-            .inner
-            .entries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+    fn remove_matching(&self, matches: impl Fn(&SubscriberEntry) -> bool) -> usize {
+        let mut entries = self.entries();
         let before = entries.len();
-        entries.retain(|e| !(e.id == id && e.sender.same_session(sender)));
-        entries.len() != before
-    }
-
-    /// Removes all subscriptions owned by `sender` (e.g. on client disconnect).
-    pub fn unsubscribe_sender(&self, sender: &EventSender) -> usize {
-        let mut entries = self
-            .inner
-            .entries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let before = entries.len();
-        entries.retain(|e| !e.sender.same_session(sender));
+        entries.retain(|e| !matches(e));
         before - entries.len()
+    }
+
+    /// Remove a subscription by ID.
+    pub fn unsubscribe(&self, id: u64) -> bool {
+        self.remove_matching(|e| e.id == id) > 0
+    }
+
+    pub(crate) fn unsubscribe_for_sender(&self, sender: &EventSender, id: u64) -> bool {
+        self.remove_matching(|e| e.id == id && e.sender.same_session(sender)) > 0
+    }
+
+    /// Remove all subscriptions owned by a disconnecting session.
+    pub fn unsubscribe_sender(&self, sender: &EventSender) -> usize {
+        self.remove_matching(|e| e.sender.same_session(sender))
     }
 
     /// Returns `true` if `sender` currently holds at least one active subscription.
     pub(crate) fn has_active_for(&self, sender: &EventSender) -> bool {
-        let entries = self
-            .inner
-            .entries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let entries = self.entries();
         entries
             .iter()
             .any(|e| !e.sender.is_closed() && e.sender.same_session(sender))
@@ -497,123 +490,9 @@ impl EventBus {
 
     /// Returns the current number of non-closed subscriptions.
     pub fn subscriber_count(&self) -> usize {
-        let mut entries = self
-            .inner
-            .entries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut entries = self.entries();
         entries.retain(|e| !e.sender.is_closed());
         entries.len()
-    }
-
-    /// Publishes an event for `topic` with JSON `data`, assigning a monotonic `seq` number.
-    ///
-    /// Returns the number of live subscribers that successfully received the frame.
-    pub fn publish(&self, topic: impl Into<String>, data: Value) -> usize {
-        self.publish_event(Event::new(topic, data))
-    }
-
-    /// Publishes a pre-built [`Event`], filling `seq` if unset, and prunes dead subscribers.
-    ///
-    /// Returns the number of live subscribers that successfully received the frame.
-    pub fn publish_event(&self, event: Event) -> usize {
-        self.dispatch(event, None)
-    }
-
-    /// Keep only the newest queued state per (topic, key) per session.
-    /// Synchronous delivery and retained history still include every event.
-    pub fn publish_latest(
-        &self,
-        topic: impl Into<String>,
-        key: impl ToString,
-        data: Value,
-    ) -> usize {
-        self.dispatch(Event::new(topic, data), Some(key.to_string().into()))
-    }
-
-    fn dispatch(&self, mut event: Event, latest: Option<Arc<str>>) -> usize {
-        // Preserve wire order across concurrent publishers only when replay is enabled.
-        let _order = self.inner.history.as_ref().map(|_| {
-            self.inner
-                .publish_order
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-        });
-        let mut history = self
-            .inner
-            .history
-            .as_ref()
-            .map(|h| h.lock().unwrap_or_else(PoisonError::into_inner));
-        if history.is_some() || event.seq.is_none() {
-            let seq = self.inner.next_seq.fetch_add(1, Ordering::AcqRel);
-            event = event.with_seq(seq);
-        }
-        if let Some(h) = history.as_mut() {
-            if h.events.len() == h.capacity {
-                h.events.pop_front();
-            }
-            h.events.push_back(Arc::new(event.clone()));
-        }
-        let targets: Vec<SubscriberEntry> = {
-            let mut entries = self
-                .inner
-                .entries
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            entries.retain(|e| !e.sender.is_closed());
-            let mut matching: Vec<SubscriberEntry> = Vec::new();
-            for entry in entries.iter() {
-                if entry
-                    .topics
-                    .iter()
-                    .any(|pat| topic_matches(pat, &event.event))
-                {
-                    matching.push(entry.clone());
-                }
-            }
-            matching
-        };
-
-        drop(history);
-        let publish_timeout = self.publish_timeout();
-        let mut delivered: Vec<EventSender> = Vec::new();
-        let mut had_failure = false;
-        let event = Arc::new(event);
-        for entry in targets {
-            let sender = entry.sender;
-            if delivered.iter().any(|s| s.same_session(&sender)) {
-                continue;
-            }
-            let accepted = if !self.allowed(&entry.auth) {
-                false
-            } else if !self.accepts(&entry.auth, &event) {
-                continue;
-            } else if let Some(queue) = entry.queue {
-                queue.push(Delivery {
-                    event: event.clone(),
-                    auth: entry.auth,
-                    latest: latest.clone(),
-                })
-            } else {
-                sender.send_timeout(&event, publish_timeout).is_ok()
-            };
-            if accepted {
-                delivered.push(sender);
-            } else {
-                // A failed live frame must not be skipped by a later checkpoint.
-                sender.disconnect();
-                had_failure = true;
-            }
-        }
-        if had_failure {
-            let mut entries = self
-                .inner
-                .entries
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            entries.retain(|e| !e.sender.is_closed());
-        }
-        delivered.len()
     }
 }
 

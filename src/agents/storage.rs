@@ -28,12 +28,14 @@ fn create(path: &Path, exclusive: bool) -> io::Result<File> {
 
 impl Store {
     pub(super) fn open(dir: &Path) -> io::Result<Self> {
-        let mut builder = fs::DirBuilder::new();
+        let builder = fs::DirBuilder::new();
         #[cfg(unix)]
-        {
+        let builder = {
+            let mut builder = builder;
             use std::os::unix::fs::DirBuilderExt;
             builder.mode(0o700);
-        }
+            builder
+        };
         if let Err(e) = builder.create(dir)
             && e.kind() != io::ErrorKind::AlreadyExists
         {

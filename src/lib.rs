@@ -16,24 +16,24 @@
 pub mod agents;
 pub mod hub;
 mod idempotency;
-pub use idempotency::IdempotencyCache;
 #[cfg(feature = "mcp-bridge")]
 pub mod mcp_bridge;
 pub mod protocol;
 pub mod pubsub;
 pub mod transport;
 mod wait;
-pub use wait::WaitContext;
 
 pub use hub::{Hub, HubService};
+pub use idempotency::IdempotencyCache;
 pub use protocol::{
-    CapabilityScope, DeltaSlice, ErrorCode, ErrorInfo, Event, ForwardPage, Grant, GrantTable,
-    Manifest, OpEffect, OpSpec, Request, Response, StreamFrame, WaitCondition, slice_delta_forward,
-    slice_delta_lines, slice_json_items, unix_now_secs,
+    Capabilities, CapabilityScope, DeltaSlice, ErrorCode, ErrorInfo, Event, ForwardPage, Grant,
+    GrantTable, Manifest, OpEffect, OpSpec, Request, Response, StreamFrame, WaitCondition,
+    project_fields, read_batch, slice_delta_forward, slice_delta_lines, slice_json_items,
+    unix_now_secs,
 };
 pub use pubsub::{
-    DEFAULT_MAX_SUBSCRIBERS, DEFAULT_PUBLISH_TIMEOUT, EventBus, ReplaySubscription, Subscription,
-    topic_matches,
+    ChangePublisher, DEFAULT_MAX_SUBSCRIBERS, DEFAULT_PUBLISH_TIMEOUT, EventBus,
+    ReplaySubscription, Subscription, topic_matches,
 };
 #[cfg(unix)]
 pub use transport::verify_peer_credentials;
@@ -43,3 +43,4 @@ pub use transport::{
     discover_services_in, prune_stale_sockets, prune_stale_sockets_in, read_bounded_line,
     resolve_socket_path, tieline_pipe_path, tieline_runtime_dir, write_bounded_frame, write_frame,
 };
+pub use wait::WaitContext;

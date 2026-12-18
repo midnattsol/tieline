@@ -1,24 +1,27 @@
 //! Optional local coordination server. See `docs/agents.md` for the wire contract.
 
 mod context;
+mod conversation;
 mod handoff;
+mod manifest;
 mod queue;
 #[cfg(feature = "persistence")]
 mod records;
 mod registry;
-#[cfg(feature = "persistence")]
-use records::Records;
-#[cfg(not(feature = "persistence"))]
-type Records<K, V> = BTreeMap<K, V>;
 mod resources;
 #[cfg(feature = "persistence")]
 mod storage;
 mod trace;
 mod wait;
 
+use manifest::OPS;
+#[cfg(feature = "persistence")]
+use records::Records;
+#[cfg(not(feature = "persistence"))]
+type Records<K, V> = BTreeMap<K, V>;
+
 use crate::{
-    ErrorCode, Event, EventBus, Manifest, OpEffect, OpSpec, PeerCred, Request, Response, Server,
-    ServerConfig, TransportError,
+    ErrorCode, Event, EventBus, PeerCred, Request, Response, Server, ServerConfig, TransportError,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -160,335 +163,10 @@ fn notify(out: &mut Vec<Event>, who: &Identity, to: &str, kind: &str, mut data: 
     ));
 }
 
-impl Conversation {
-    fn send(
-        &mut self,
-        who: &Identity,
-        out: &mut Vec<Event>,
-        kind: &str,
-        msg: Message,
-        limit: usize,
-    ) -> ResultData {
-        if (kind == "signal") != msg.event.is_some()
-            || msg.event.as_ref().is_some_and(|e| {
-                e.len() > 128
-                    || ["agent.", "task.", "lease."]
-                        .iter()
-                        .any(|prefix| e.starts_with(prefix))
-                    || !e.split('.').all(valid)
-            })
-        {
-            return Err(invalid("expected a dotted event name only for signals"));
-        }
-        if !valid(&msg.id)
-            || !valid(&msg.to)
-            || msg.text.trim().is_empty()
-            || (kind == "answer") != msg.reply_to.is_some()
-        {
-            return Err(invalid(
-                "expected id, to, text and reply_to only for answers",
-            ));
-        }
-        if let Some(old) = self.messages.get(&msg.id) {
-            return if old.from == who.agent && old.kind == kind && old.message == msg {
-                Ok(old.receipt())
-            } else {
-                Err(invalid("message id conflict"))
-            };
-        }
-        if self.messages.len() >= limit
-            || self
-                .sender_counts
-                .get(&who.agent)
-                .copied()
-                .unwrap_or_default()
-                >= limit.div_ceil(2).max(8)
-        {
-            return Err(Response::err(ErrorCode::Busy, "message capacity reached"));
-        }
-        if let Some(id) = &msg.reply_to {
-            let question = self.messages.get(id).ok_or_else(missing)?;
-            if question.kind != "question"
-                || question.message.to != who.agent
-                || question.from != msg.to
-            {
-                return Err(denied());
-            }
-            if question.answer_id.is_some() {
-                return Err(invalid("already answered"));
-            }
-            let question = self.messages.get_mut(id).unwrap();
-            question.answer_id = Some(msg.id.clone());
-            question.delivered = true;
-        }
-        let id = msg.id.clone();
-        let record = Record {
-            message: msg,
-            from: who.agent.clone(),
-            kind: kind.into(),
-            delivered: false,
-            answer_id: None,
-            created_ms: registry::now(),
-        };
-        *self.sender_counts.entry(who.agent.clone()).or_default() += 1;
-        self.messages.insert(id.clone(), record);
-        let saved = &self.messages[&id];
-        let topic = saved
-            .message
-            .event
-            .as_ref()
-            .map(|name| format!("signal.{name}"));
-        notify(
-            out,
-            who,
-            &saved.message.to,
-            topic.as_deref().unwrap_or(kind),
-            json!(saved),
-        );
-        Ok(saved.receipt())
-    }
-
-    fn update_task(
-        &mut self,
-        who: &Identity,
-        req: Request,
-        limit: usize,
-        out: &mut Vec<Event>,
-    ) -> ResultData {
-        let id = req.params["id"].as_str().unwrap_or_default();
-
-        if self.jobs.contains_key(id) {
-            return Err(invalid("managed task requires queue operations"));
-        }
-        let mut task: Task = parse(req.params)?;
-        if !valid(&task.id) || task.status.as_ref().is_some_and(|s| !valid(s)) {
-            return Err(invalid("invalid task id"));
-        }
-        let revision = match self.tasks.get(&task.id) {
-            Some((owner, _)) if *owner != who.agent => return Err(denied()),
-            Some((_, old)) => old.revision,
-            None if self.tasks.len() >= limit => {
-                return Err(Response::err(ErrorCode::Busy, "task capacity reached"));
-            }
-            None => 0,
-        };
-        if task.revision != revision {
-            return Err(invalid("stale revision"));
-        }
-        task.revision += 1;
-        out.push(change(
-            &who.session_id,
-            "task.changed",
-            json!({"id":task.id}),
-        ));
-        if task.status.as_deref() == Some("done") {
-            registry::release_files(&mut self.leases, &task, &who.agent, &who.session_id, out);
-        }
-        let result = json!({"owner":who.agent,"task":task});
-        self.tasks
-            .insert(task.id.clone(), (who.agent.clone(), task));
-        Ok(result)
-    }
-    fn handle(
-        &mut self,
-        who: &Identity,
-        out: &mut Vec<Event>,
-        req: Request,
-        limit: usize,
-    ) -> ResultData {
-        let id = req.params["id"].as_str().unwrap_or_default();
-        match req.op.as_str() {
-            "capsule.export" | "capsule.import" | "context.read" | "context.set" => {
-                self.context(who, req, limit, out)
-            }
-            "trace" | "metrics" => self.trace.query(who, &req),
-            "maintenance.prune" => {
-                let before = req.params["before_ms"]
-                    .as_u64()
-                    .filter(|n| *n <= registry::now())
-                    .ok_or_else(|| invalid("invalid cutoff"))?;
-                let count = self.prune_jobs(who, before);
-                if count > 0 {
-                    out.push(change(
-                        &who.session_id,
-                        "task.pruned",
-                        json!({"count":count}),
-                    ));
-                }
-                let old = self.messages.len();
-                self.messages.retain(|_, r| {
-                    r.from != who.agent
-                        || r.created_ms > before
-                        || !r.delivered
-                        || matches!(r.kind.as_str(), "question" | "answer")
-                });
-                if let Some(count) = self.sender_counts.get_mut(&who.agent) {
-                    *count -= old - self.messages.len();
-                }
-                let drafts = self.prune_drafts(who, before);
-                Ok(json!({"jobs":count,"messages":old-self.messages.len(),"drafts":drafts}))
-            }
-            "agent.question" | "agent.answer" | "agent.progress" | "agent.blocked"
-            | "agent.done" | "agent.signal" => self.send(
-                who,
-                out,
-                &req.op["agent.".len()..],
-                parse(req.params)?,
-                limit,
-            ),
-            "agent.ack" => {
-                let record = self.messages.get(id).ok_or_else(missing)?;
-                if record.message.to != who.agent {
-                    return Err(denied());
-                }
-                if record.delivered {
-                    return Ok(record.receipt());
-                }
-                let record = self.messages.get_mut(id).unwrap();
-                record.delivered = true;
-                notify(
-                    out,
-                    who,
-                    &record.from,
-                    "ack",
-                    json!({"id":id,"from":who.agent,"status":"delivered"}),
-                );
-                Ok(record.receipt())
-            }
-            "agent.get" => {
-                let r = self
-                    .messages
-                    .get(id)
-                    .filter(|r| r.from == who.agent || r.message.to == who.agent)
-                    .ok_or_else(missing)?;
-                Ok(json!({"message":r,"receipt":r.receipt()}))
-            }
-            "agent.pending" => Ok(page(
-                &req.params,
-                self.messages
-                    .values()
-                    .filter(|r| {
-                        r.message.to == who.agent
-                            && (!r.delivered || (r.kind == "question" && r.answer_id.is_none()))
-                    })
-                    .map(|r| r.message.id.as_str()),
-            )),
-            "agent.register" | "agent.unregister" | "agent.find" | "agent.info" => {
-                self.presence(who, req, limit)
-            }
-            "lease.acquire" | "lease.renew" | "lease.release" | "lease.get" => {
-                self.lease(who, req, limit, out)
-            }
-            "handoff" | "handoff.get" | "handoff.accept" | "handoff.decline" | "handoff.cancel" => {
-                self.transfer(who, req, out, limit)
-            }
-            "handoff.pending" => Ok(page(&req.params, self.offers(who))),
-            "resource.put" | "resource.info" | "resource.read" => self.resource(who, req, limit),
-            "task.enqueue" | "task.claim" | "task.heartbeat" | "task.complete" | "task.fail"
-            | "task.retry" | "task.abandon" | "task.inspect" | "task.queue" => {
-                self.queue(who, req, limit, out)
-            }
-            "task.update" => self.update_task(who, req, limit, out),
-            "task.get" => {
-                let (owner, task) = self.tasks.get(id).ok_or_else(missing)?;
-                Ok(json!({"owner":owner,"task":task}))
-            }
-            "task.list" => Ok(page(&req.params, self.tasks.keys().map(String::as_str))),
-            _ => Err(Response::err(ErrorCode::NotFound, "unknown operation")),
-        }
-    }
-}
-
 fn page<'a>(params: &Value, ids: impl Iterator<Item = &'a str>) -> Value {
     let after = params["after"].as_str().unwrap_or_default();
     let ids: Vec<_> = ids.filter(|id| *id > after).take(100).collect();
     json!({"ids":ids})
-}
-
-const OPS: &[(&str, &str, bool)] = &[
-    ("maintenance.prune", "before_ms", true),
-    ("capsule.export", "task", false),
-    ("capsule.import", "capsule", true),
-    (
-        "context.read",
-        "task [max_tokens priority level bytes_per_token]",
-        false,
-    ),
-    ("context.set", "task revision notes", true),
-    ("trace", "[correlation]", false),
-    ("metrics", "", false),
-    (
-        "task.enqueue",
-        "id objective [priority depends capabilities max_attempts backoff_ms]",
-        true,
-    ),
-    ("task.claim", "ttl_ms [id key]", true),
-    ("task.heartbeat", "id fence ttl_ms [detail]", true),
-    ("task.complete", "id fence [detail]", true),
-    ("task.fail", "id fence [detail]", true),
-    ("task.abandon", "id fence [detail]", true),
-    ("task.retry", "id", true),
-    ("task.inspect", "id", false),
-    ("task.queue", "[status after]", false),
-    ("agent.snapshot", "[after]", false),
-    ("agent.signal", "id to event text", true),
-    ("wait", "any [epoch]", false),
-    ("agent.register", "capabilities status ttl_ms", true),
-    ("agent.unregister", "", true),
-    ("agent.find", "[capabilities] [status] [after]", false),
-    ("agent.info", "name", false),
-    ("lease.acquire", "resource ttl_ms", true),
-    ("lease.renew", "resource fence ttl_ms", true),
-    ("lease.release", "resource fence", true),
-    ("lease.get", "resource", false),
-    (
-        "handoff",
-        "id task revision to objective [completed decisions pending refs cursor]",
-        true,
-    ),
-    ("handoff.get", "id", false),
-    ("handoff.pending", "[after]", false),
-    ("handoff.accept", "id", true),
-    ("handoff.decline", "id", true),
-    ("handoff.cancel", "id", true),
-    ("resource.put", "id text [summary readers more]", true),
-    ("resource.info", "ref", false),
-    ("resource.read", "ref", false),
-    ("agent.question", "id to text", true),
-    ("agent.answer", "id to text reply_to", true),
-    ("agent.blocked", "id to text", true),
-    ("agent.progress", "id to text", true),
-    ("agent.done", "id to text", true),
-    ("agent.ack", "id", true),
-    ("agent.get", "id", false),
-    ("agent.pending", "[after]", false),
-    (
-        "task.update",
-        "id revision files progress pending_tests [status]",
-        true,
-    ),
-    ("task.get", "id", false),
-    ("task.list", "[after]", false),
-];
-
-fn manifest() -> Manifest {
-    let ops = OPS
-        .iter()
-        .map(|&(name, args, write)| OpSpec {
-            op: name.into(),
-            usage: format!("{name} session_id {args}"),
-            summary: String::new(),
-            requires_write: write,
-            effect: if write {
-                OpEffect::Write
-            } else {
-                OpEffect::ReadOnly
-            },
-            idempotent: !write,
-            params_schema: None,
-        })
-        .collect();
-    Manifest::new("agents", env!("CARGO_PKG_VERSION"), ops)
 }
 
 /// Binds a dedicated coordination service with its own authenticated replay bus.
@@ -621,72 +299,80 @@ impl Runtime {
         let max_line = config.max_line_bytes.max(1024);
         let runtime = Arc::new(self);
         runtime.start_timer()?;
-        let mut server = Server::bind_streaming(
-            config.with_event_bus(runtime.bus.clone()),
-            move |mut req, peer, sender| {
-                if req.op == "hello" {
-                    let mut supported = vec![
-                        "replay", "queue", "capsule", "context", "trace", "leases", "handoff",
-                        "wait",
-                    ];
-                    if runtime.history == 0 {
-                        supported.retain(|name| *name != "replay");
-                    }
-                    #[cfg(feature = "persistence")]
-                    if runtime.store.is_some() {
-                        supported.push("persistence");
-                    }
-                    if !req.params["versions"]
-                        .as_array()
-                        .is_some_and(|a| a.iter().any(|v| v == "tieline/1"))
-                        || req.params.get("require").is_some_and(|v| {
-                            !v.as_array().is_some_and(|a| {
-                                a.iter()
-                                    .all(|v| v.as_str().is_some_and(|s| supported.contains(&s)))
-                            })
+        let config = config.with_event_bus(runtime.bus.clone());
+        let description = json!({"manifest":manifest::build(config.capabilities())});
+        let mut server = Server::bind_streaming(config, move |mut req, peer, sender| {
+            if req.op == "hello" {
+                let mut supported = vec![
+                    "replay", "queue", "capsule", "context", "trace", "leases", "handoff", "wait",
+                ];
+                if runtime.history == 0 {
+                    supported.retain(|name| *name != "replay");
+                }
+                #[cfg(feature = "persistence")]
+                if runtime.store.is_some() {
+                    supported.push("persistence");
+                }
+                if !req.params["versions"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|v| v == "tieline/1"))
+                    || req.params.get("require").is_some_and(|v| {
+                        !v.as_array().is_some_and(|a| {
+                            a.iter()
+                                .all(|v| v.as_str().is_some_and(|s| supported.contains(&s)))
                         })
-                    {
-                        return invalid("no compatible protocol or capability");
-                    }
-                    return Response::ok(
-                        json!({"protocol":"tieline/1","capabilities":supported,"max_line_bytes":max_line,"history":runtime.history}),
-                    );
-                }
-                if req.op == "describe" {
-                    return Response::ok(json!({"manifest":manifest()}));
-                }
-                let Some(who) = resolve(req.token.as_deref(), peer).filter(Identity::is_valid)
-                else {
-                    return denied();
-                };
-                if req
-                    .params
-                    .as_object_mut()
-                    .and_then(|p| p.remove("session_id"))
-                    != Some(json!(who.session_id))
+                    })
                 {
-                    return denied();
+                    return invalid("no compatible protocol or capability");
                 }
-                if req.params.to_string().len() + 1024 > max_line {
-                    return invalid("payload too large for coordination frames");
+                return Response::ok(
+                    json!({"protocol":"tieline/1","capabilities":supported,"max_line_bytes":max_line,"history":runtime.history}),
+                );
+            }
+            if req.op == "describe" {
+                return Response::ok(description.clone());
+            }
+            let Some(who) = resolve(req.token.as_deref(), peer).filter(Identity::is_valid) else {
+                return denied();
+            };
+            if req
+                .params
+                .as_object_mut()
+                .and_then(|p| p.remove("session_id"))
+                != Some(json!(who.session_id))
+            {
+                return denied();
+            }
+            if req.params.to_string().len() + 1024 > max_line {
+                return invalid("payload too large for coordination frames");
+            }
+            let read = req.op == "resource.read";
+            let projection = if manifest::PROJECTED.contains(&req.op.as_str()) {
+                req.params.as_object_mut().and_then(|p| p.remove("fields"))
+            } else {
+                None
+            };
+            let result = if req.op == "wait" {
+                runtime.wait(&who, req, sender)
+            } else {
+                runtime.run(&who, req)
+            };
+            let result = match projection {
+                Some(fields) => {
+                    result.and_then(|data| crate::project_fields(data, &json!({"fields": fields})))
                 }
-                let read = req.op == "resource.read";
-                let result = if req.op == "wait" {
-                    runtime.wait(&who, req, sender)
-                } else {
-                    runtime.run(&who, req)
-                };
-                match result {
-                    Ok(data) if read => {
-                        let next = data["next"].as_u64().unwrap();
-                        let more = data["more"] == true;
-                        Response::ok_delta(data, next, more)
-                    }
-                    Ok(data) => Response::ok(data),
-                    Err(err) => err,
+                None => result,
+            };
+            match result {
+                Ok(data) if read => {
+                    let next = data["next"].as_u64().unwrap();
+                    let more = data["more"] == true;
+                    Response::ok_delta(data, next, more)
                 }
-            },
-        )?;
+                Ok(data) => Response::ok(data),
+                Err(err) => err,
+            }
+        })?;
         // Only committed notifications may advance this service's replay sequence.
         server.managed_bus = true;
         Ok(server)

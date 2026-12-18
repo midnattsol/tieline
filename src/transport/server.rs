@@ -23,7 +23,7 @@ use super::framing::{read_bounded_line, write_bounded_frame, write_frame};
 use super::{DEFAULT_MAX_CONCURRENT_CLIENTS, DEFAULT_MAX_LINE_BYTES, PeerCred, TransportError};
 
 #[cfg(any(unix, windows))]
-pub(super) type InFlightMap = Mutex<HashMap<(Option<u32>, u64), Vec<CancelToken>>>;
+type InFlightMap = Mutex<HashMap<(Option<u32>, u64), Vec<CancelToken>>>;
 
 /// Cooperative cancellation handle for in-flight blocking requests (e.g. `wait`).
 #[derive(Clone, Default)]
@@ -84,17 +84,16 @@ impl EventSender {
 
     /// Returns `true` once the client session has disconnected or closed.
     pub fn is_closed(&self) -> bool {
-        if self.closed.load(Ordering::Acquire) {
-            return true;
-        }
+        let closed = self.closed.load(Ordering::Acquire);
         #[cfg(unix)]
-        if let Some((_, ref stream)) = self.peer_stream
+        if !closed
+            && let Some((_, ref stream)) = self.peer_stream
             && is_unix_peer_disconnected(stream)
         {
             self.mark_closed();
             return true;
         }
-        false
+        closed
     }
 
     /// Returns `true` if the current in-flight request was cancelled (`op: "cancel"`) or closed.
@@ -215,6 +214,21 @@ pub struct ServerConfig {
 }
 
 impl ServerConfig {
+    /// Transport capabilities for a describe handler. Add operation-specific
+    /// features only for handlers that implement them.
+    pub fn capabilities(&self) -> crate::Capabilities {
+        crate::Capabilities {
+            subscriptions: self.event_bus.is_some(),
+            replay: self
+                .event_bus
+                .as_ref()
+                .is_some_and(EventBus::supports_replay),
+            cancellation: true,
+            max_frame_bytes: Some(self.max_line_bytes.max(1024)),
+            ..Default::default()
+        }
+    }
+
     /// Creates a server configuration with hardened defaults.
     pub fn new(socket_path: impl Into<PathBuf>) -> Self {
         Self {
@@ -243,6 +257,7 @@ impl ServerConfig {
 /// Running local `tieline` NDJSON server. Cleans up its socket file cleanly on [`Drop`].
 pub struct Server {
     pub(super) socket_path: PathBuf,
+    #[cfg(unix)]
     pub(super) latest_symlink: Option<PathBuf>,
     pub(super) shutdown: Arc<AtomicBool>,
     pub(super) event_bus: Option<EventBus>,
@@ -296,36 +311,27 @@ impl Server {
     {
         let listener = bind_unix_listener(&config)?;
 
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let shutdown_bg = Arc::clone(&shutdown);
-        let active_clients = Arc::new(AtomicUsize::new(0));
-        let in_flight: Arc<InFlightMap> = Arc::new(Mutex::new(HashMap::new()));
-        let event_bus = config.event_bus.clone();
-        let bus_bg = event_bus.clone();
-        let handler = Arc::new(handler);
-        let max_clients = config.max_concurrent_clients.max(1);
-        let max_line = config.max_line_bytes.max(1024);
-        let io_timeout = config.io_timeout;
-
+        let clients = Connections::new(&config, handler);
+        let shutdown = clients.shutdown.clone();
         thread::Builder::new()
             .name("tieline-accept".to_owned())
             .spawn(move || {
                 // Blocking `accept()` = 0 wakeups / 0% CPU when idle; `Drop` wakes it cleanly.
                 for incoming in listener.incoming() {
-                    if shutdown_bg.load(Ordering::Acquire) {
+                    if clients.shutdown.load(Ordering::Acquire) {
                         break;
                     }
                     let mut stream = match incoming {
                         Ok(s) => s,
                         Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                         Err(_) => {
-                            if shutdown_bg.load(Ordering::Acquire) {
+                            if clients.shutdown.load(Ordering::Acquire) {
                                 break;
                             }
                             continue;
                         }
                     };
-                    if shutdown_bg.load(Ordering::Acquire) {
+                    if clients.shutdown.load(Ordering::Acquire) {
                         break;
                     }
                     let peer = match verify_peer_credentials(&stream) {
@@ -338,35 +344,7 @@ impl Server {
                             continue;
                         }
                     };
-                    let prev = active_clients.fetch_add(1, Ordering::AcqRel);
-                    if prev >= max_clients {
-                        active_clients.fetch_sub(1, Ordering::AcqRel);
-                        let _ = write_frame(
-                            &mut stream,
-                            &Response::err(ErrorCode::Busy, "too many concurrent clients"),
-                        );
-                        continue;
-                    }
-                    let h = Arc::clone(&handler);
-                    let slot = ClientSlotGuard::new(Arc::clone(&active_clients));
-                    let reg = Arc::clone(&in_flight);
-                    let bus_conn = bus_bg.clone();
-                    let stop_conn = Arc::clone(&shutdown_bg);
-                    let _ = thread::Builder::new()
-                        .name("tieline-client".to_owned())
-                        .spawn(move || {
-                            let _slot = slot;
-                            handle_connection(
-                                stream,
-                                peer,
-                                h.as_ref(),
-                                &reg,
-                                bus_conn.as_ref(),
-                                &stop_conn,
-                                max_line,
-                                io_timeout,
-                            );
-                        });
+                    clients.accept(stream, peer);
                 }
             })?;
 
@@ -375,7 +353,7 @@ impl Server {
             latest_symlink: config.latest_symlink,
             shutdown,
             managed_bus: false,
-            event_bus,
+            event_bus: config.event_bus,
         })
     }
 
@@ -419,23 +397,6 @@ impl Drop for Server {
                 .write(true)
                 .open(&self.socket_path);
         }
-    }
-}
-
-#[cfg(any(unix, windows))]
-pub(super) struct ClientSlotGuard(Arc<AtomicUsize>);
-
-#[cfg(any(unix, windows))]
-impl ClientSlotGuard {
-    pub(super) fn new(counter: Arc<AtomicUsize>) -> Self {
-        Self(counter)
-    }
-}
-
-#[cfg(any(unix, windows))]
-impl Drop for ClientSlotGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -532,232 +493,7 @@ fn bind_unix_listener(config: &ServerConfig) -> Result<UnixListener, TransportEr
     Ok(listener)
 }
 
-#[cfg(unix)]
-#[allow(clippy::too_many_arguments)]
-fn handle_connection<F>(
-    stream: UnixStream,
-    peer: PeerCred,
-    handler: &F,
-    in_flight: &InFlightMap,
-    event_bus: Option<&EventBus>,
-    shutdown: &AtomicBool,
-    max_line: usize,
-    io_timeout: Duration,
-) where
-    F: Fn(Request, PeerCred, &EventSender) -> Response,
-{
-    let _ = stream.set_read_timeout(Some(io_timeout));
-    let _ = stream.set_write_timeout(Some(io_timeout));
-    let Ok(writer_stream) = stream.try_clone() else {
-        return;
-    };
-    let Ok(events) = EventSender::new_unix(writer_stream, io_timeout, max_line) else {
-        return;
-    };
-    let mut reader = BufReader::new(stream);
-    handle_stream_loop(
-        &mut reader,
-        &events,
-        peer,
-        handler,
-        in_flight,
-        event_bus,
-        shutdown,
-        max_line,
-    );
-}
-
 #[cfg(any(unix, windows))]
-fn handle_cancel_request(req: &Request, peer: PeerCred, in_flight: &InFlightMap) -> Response {
-    let target = req
-        .params
-        .get("target_id")
-        .and_then(serde_json::Value::as_u64);
-    let cancelled = target
-        .and_then(|tid| in_flight.lock().ok()?.get(&(peer.pid, tid)).cloned())
-        .map(|tokens| {
-            for tok in &tokens {
-                tok.cancel();
-            }
-            !tokens.is_empty()
-        })
-        .unwrap_or(false);
-    Response::ok(serde_json::json!({
-        "cancelled": cancelled,
-        "target_id": target,
-    }))
-    .with_id(req.id)
-}
-
+mod session;
 #[cfg(any(unix, windows))]
-fn subscribe(
-    req: &Request,
-    peer: PeerCred,
-    events: &EventSender,
-    bus: &EventBus,
-) -> Result<(), TransportError> {
-    if let Err(reason) = bus.authorize_subscribe(req, peer) {
-        return events.send_response(&Response::err(ErrorCode::Denied, reason).with_id(req.id));
-    }
-    let topics = match req.params.get("topics") {
-        None => Vec::new(),
-        Some(value) => match serde_json::from_value::<Vec<String>>(value.clone()) {
-            Ok(t) => t,
-            Err(_) => {
-                return events.send_response(
-                    &Response::err(ErrorCode::InvalidRequest, "expected string topics")
-                        .with_id(req.id),
-                );
-            }
-        },
-    };
-    // Lock before registration so even an immediate live publish follows replay.
-    let mut writer = events
-        .writer
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (response, replay) = bus
-        .register(events, topics, req, peer)
-        .unwrap_or_else(|err| (err, vec![]));
-    let result = (|| {
-        write_bounded_frame(
-            &mut *writer,
-            &response.with_id(req.id),
-            events.max_line_bytes,
-        )?;
-        // Bound the time a live publisher can spend waiting for a slow replay.
-        let started = std::time::Instant::now();
-        let budget = bus.publish_timeout();
-        for event in replay {
-            if events.is_closed()
-                || bus.authorize_subscribe(req, peer).is_err()
-                || !bus.visible(peer, req, &event)
-            {
-                return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
-            }
-            let remaining = budget.saturating_sub(started.elapsed());
-            if remaining.is_zero() {
-                return Err(io::Error::from(io::ErrorKind::TimedOut).into());
-            }
-            #[cfg(unix)]
-            if let Some((_, stream)) = &events.peer_stream {
-                stream.set_write_timeout(Some(remaining))?;
-            }
-            write_bounded_frame(&mut *writer, &*event, events.max_line_bytes)?;
-        }
-        #[cfg(unix)]
-        if let Some((timeout, stream)) = &events.peer_stream {
-            stream.set_write_timeout(Some(*timeout))?;
-        }
-        Ok(())
-    })();
-    // Invalidate the sender before releasing the writer to queued live events.
-    if result.is_err() {
-        events.disconnect();
-    }
-    result
-}
-
-#[cfg(any(unix, windows))]
-fn unsubscribe(req: &Request, events: &EventSender, bus: &EventBus) -> Response {
-    let removed = match req
-        .params
-        .get("subscription_id")
-        .and_then(serde_json::Value::as_u64)
-    {
-        Some(id) => usize::from(bus.unsubscribe_for_sender(events, id)),
-        None => bus.unsubscribe_sender(events),
-    };
-    Response::ok(serde_json::json!({ "removed": removed })).with_id(req.id)
-}
-
-#[cfg(any(unix, windows))]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn handle_stream_loop<R, F>(
-    reader: &mut BufReader<R>,
-    events: &EventSender,
-    peer: PeerCred,
-    handler: &F,
-    in_flight: &InFlightMap,
-    event_bus: Option<&EventBus>,
-    shutdown: &AtomicBool,
-    max_line: usize,
-) where
-    R: io::Read,
-    F: Fn(Request, PeerCred, &EventSender) -> Response,
-{
-    let _cleanup = SessionCleanupGuard { events, event_bus };
-    loop {
-        match read_bounded_line(reader, max_line) {
-            Ok(Some(line)) => {
-                if line.trim().is_empty() {
-                    continue;
-                }
-                let resp = match serde_json::from_str::<Request>(&line) {
-                    Ok(req) if req.op == "cancel" => handle_cancel_request(&req, peer, in_flight),
-                    Ok(req) => {
-                        if let Some(bus) = event_bus
-                            && req.op == "subscribe"
-                        {
-                            if subscribe(&req, peer, events, bus).is_err() {
-                                break;
-                            }
-                            continue;
-                        } else if let Some(bus) = event_bus
-                            && req.op == "unsubscribe"
-                        {
-                            unsubscribe(&req, events, bus)
-                        } else {
-                            let req_id = req.id;
-                            let token = CancelToken::default();
-                            events.set_cancel_token(token.clone());
-                            let key = req_id.map(|id| (peer.pid, id));
-                            if let Some(k) = key
-                                && let Ok(mut map) = in_flight.lock()
-                            {
-                                map.entry(k).or_default().push(token.clone());
-                            }
-                            let _guard = CancelGuard {
-                                in_flight,
-                                key,
-                                token,
-                            };
-                            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                handler(req, peer, events)
-                            })) {
-                                Ok(r) => r.with_id(req_id),
-                                Err(_) => Response::err(ErrorCode::Internal, "handler panicked")
-                                    .with_id(req_id),
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        Response::err(ErrorCode::InvalidRequest, format!("invalid json: {e}"))
-                    }
-                };
-                if events.send_response(&resp).is_err() {
-                    break;
-                }
-            }
-            Ok(None) => break,
-            Err(TransportError::FrameTooLarge(limit)) => {
-                let _ = events.send_response(&Response::err(
-                    ErrorCode::InvalidRequest,
-                    format!("request exceeds {limit} byte limit"),
-                ));
-                break;
-            }
-            Err(TransportError::Io(e))
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-                ) && !shutdown.load(Ordering::Acquire)
-                    && !events.is_closed()
-                    && event_bus.is_some_and(|bus| bus.has_active_for(events)) =>
-            {
-                continue;
-            }
-            Err(_) => break,
-        }
-    }
-}
+pub(super) use session::Connections;

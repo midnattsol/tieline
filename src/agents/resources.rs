@@ -121,22 +121,15 @@ impl Conversation {
             .ok_or_else(missing)?;
         let mut data = r.info(key);
         if req.op == "resource.read" {
-            let start =
-                usize::try_from(req.cursor.unwrap_or(0)).map_err(|_| invalid("bad cursor"))?;
-            if !r.text.is_char_boundary(start) {
-                return Err(invalid("invalid UTF-8 offset"));
-            }
-            let n = req.max_bytes.unwrap_or(4096).min(32768);
-            let mut end = (start + n).min(r.text.len());
-            while !r.text.is_char_boundary(end) {
-                end -= 1;
-            }
-            if end == start && start < r.text.len() {
+            let budget = req.max_bytes.unwrap_or(4096).min(32768);
+            if budget == 0 && req.cursor.unwrap_or(0) < r.text.len() as u64 {
                 return Err(invalid("budget too small for next character"));
             }
-            data["text"] = json!(&r.text[start..end]);
-            data["next"] = json!(end);
-            data["more"] = json!(end < r.text.len());
+            let page =
+                crate::slice_delta_forward(&r.text, 0, req.cursor, budget).map_err(invalid)?;
+            data["text"] = json!(page.data);
+            data["next"] = json!(page.next_cursor);
+            data["more"] = json!(page.truncated);
         }
         Ok(data)
     }

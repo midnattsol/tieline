@@ -31,5 +31,4 @@ too_many_lines = "warn"
 
 [[bin]]
 name = "tieline"
-path = "src/bin/tieline.rs"
-required-features = ["persistence"]
+path = "src/bin/tieline/main.rs"

@@ -33,6 +33,38 @@ With the optional zero-dependency MCP compatibility bridge (`tieline_read` / `ti
 cargo add tieline --features mcp-bridge
 ```
 
+## Inspector and interoperability checks
+
+Build the CLI from this checkout with `cargo install --path .`. Only the
+persistent coordination server command needs `--features persistence`.
+
+```sh
+tieline discover
+tieline doctor
+tieline describe myapp
+tieline call myapp list '{"fields":["id","title"]}'
+tieline watch myapp 'item.*'
+tieline check --socket ./myapp.sock --topic 'item.*'
+```
+
+Use a socket path, an unambiguous service name or `tool@pid`. The client
+uses `TIELINE_TOKEN` for one target. Global diagnostics never forward it.
+Keep secrets out of command arguments. Use `tieline call TARGET < request.json`
+for complete frames. `watch` starts live. Use `listen` for replay.
+
+`doctor [TARGET]` reports service identity, operation count, capabilities,
+response bytes and discovery latency. `check` validates the manifest, request
+IDs and session reuse. It checks cancellation of a completed ID when advertised.
+With `--topic` it subscribes, unsubscribes and attempts cursor resume when
+available. Supply a topic the caller can read. The JSON report lists only
+the checks that ran. A failure returns a nonzero exit status.
+
+Use `check TARGET --probe-limit` only with isolated fixtures. It sends padded
+`describe` requests at the declared limit and one byte above it, up to a
+declared limit of 1 MiB. The fixture must accept an ignored `pad` parameter.
+These checks do not certify application permissions or cancellation of a
+running command.
+
 ## Optional server helpers
 
 These APIs work with the default features. See the [wire contract](docs/tieline-1.md)
@@ -40,11 +72,28 @@ for cursor units, filtering, replay and retry limits.
 
 | Goal | API |
 | --- | --- |
+| Discover optional support | `ServerConfig::capabilities`, `Manifest::set_capabilities` and `Manifest::capabilities` |
+| Select authorized object keys | `project_fields(data, &req.params)` |
+| Combine explicitly allowed reads | `read_batch(&req, &allowed, limit, handler)` |
 | Limit event visibility per resource | `EventBus::with_event_filter` alongside `with_subscribe_auth` |
+| Suppress repeated observations before building JSON | `let states = bus.changes(capacity)`, `states.publish_if_changed(key, value, build)`, `states.forget(&key)` |
 | Collapse pending state updates | `with_delivery_queue(64)` and `publish_latest(topic, resource_id, data)` |
 | Read every retained page | `slice_delta_forward` for UTF-8 bytes and `slice_json_items` for JSON arrays |
 | Wait for shared state | `WaitContext::park` with a mutex and condition variable |
 | Retry a supported write | `Request::with_idempotency_key` and a shared `IdempotencyCache` |
+
+Create a change publisher once and reuse it across observations. For example,
+use a pane ID as the key and its status as the value. The sequence
+`working → working → done → working` emits three events even with no listeners
+on a history-enabled bus. Include the title in the value if renaming the pane
+should also emit an event. Call `forget` when a resource closes. On overflow
+the oldest inserted key is forgotten and its next observation publishes again.
+Use `publish_latest` only when intermediate queued states are dispensable.
+
+See [capabilities, projection and read batches](docs/tieline-1.md#74-optional-capabilities).
+The batch helper requires a per-read authorization check. To compare it
+with sequential calls on a persistent Unix socket, run
+`cargo test --release --test batch measure_reads -- --ignored --nocapture`.
 
 Create the cache once per server. Inside the handler, check authorization on
 every attempt before looking up the key. Derive the scope from the verified
