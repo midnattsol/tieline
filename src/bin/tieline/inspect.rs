@@ -1,5 +1,8 @@
 //! Generic inspector and bounded, read-only interoperability probes.
-use super::Result;
+use super::{
+    Result, help,
+    output::{Output, plain},
+};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -18,18 +21,29 @@ pub(super) fn resolve(target: &str) -> Result<PathBuf> {
             || e.pid
                 .is_some_and(|pid| format!("{}@{pid}", e.tool) == target)
     });
-    let endpoint = matches
-        .next()
-        .ok_or("unknown service, specify a socket path")?;
+    let endpoint = matches.next().ok_or_else(|| {
+        format!("Service {target:?} was not found. Run 'tieline discover' or pass a socket path.")
+    })?;
     if matches.next().is_some() {
-        return Err("ambiguous service, specify tool@pid or a path".into());
+        return Err(format!("Multiple services match {target:?}. Run 'tieline discover' and select tool@pid or a socket path.").into());
     }
     Ok(endpoint.socket_path)
 }
 
-pub(super) fn discover(doctor: bool) -> Result<()> {
+pub(super) fn discover(doctor: bool, output: Output) -> Result<()> {
     let mut failed = false;
-    for service in discover_services() {
+    let services = discover_services();
+    if output == Output::Human {
+        if services.is_empty() {
+            println!(
+                "No services found in {}.\nStart a Tieline service or pass a socket path to 'tieline doctor'.",
+                plain(&tieline::tieline_runtime_dir().display().to_string())
+            );
+        } else if !doctor {
+            println!("  {:24}Socket", "Target");
+        }
+    }
+    for service in services {
         let mut row = json!({"tool":service.tool,"pid":service.pid,"socket":service.socket_path});
         if doctor {
             // Never forward an ambient credential to all discovered services.
@@ -41,7 +55,24 @@ pub(super) fn discover(doctor: bool) -> Result<()> {
                 }
             }
         }
-        println!("{row}");
+        if output == Output::Json {
+            println!("{row}");
+            continue;
+        }
+        let mut target = plain(&service.tool);
+        if let Some(pid) = service.pid {
+            target.push_str(&format!("@{pid}"))
+        }
+        println!(
+            "  {target:24}{}",
+            plain(&service.socket_path.display().to_string())
+        );
+        if let Some(report) = row.get("report") {
+            output.report(report)
+        }
+        if let Some(e) = row["error"].as_str() {
+            println!("  [failed] {}", plain(e))
+        }
     }
     if failed {
         return Err("one or more services failed diagnostics".into());
@@ -50,7 +81,10 @@ pub(super) fn discover(doctor: bool) -> Result<()> {
 }
 
 fn read_description(response: Response) -> Result<Manifest> {
-    if !response.ok || response.error.is_some() {
+    if let Some(error) = response.error {
+        return Err(format!("describe failed ({})", plain(&error.message)).into());
+    }
+    if !response.ok {
         return Err("describe failed".into());
     }
 
@@ -59,17 +93,24 @@ fn read_description(response: Response) -> Result<Manifest> {
     Ok(manifest)
 }
 
-pub(super) fn run(cmd: &str, args: &[String], token: Option<&str>) -> Result<()> {
-    let (target, mut rest) = match args {
-        [flag, path, tail @ ..] if flag == "--socket" => (PathBuf::from(path), tail),
-        [name, tail @ ..] => (resolve(name)?, tail),
-        _ => return Err(super::USAGE.into()),
+pub(super) fn run(cmd: &str, args: &[String], token: Option<&str>, output: Output) -> Result<()> {
+    let (target, explicit, mut rest) = match args {
+        [flag, path, tail @ ..] if flag == "--socket" && !path.starts_with("--") => {
+            (path, true, tail)
+        }
+        [name, tail @ ..] if !name.starts_with('-') => (name, false, tail),
+        _ => return Err(help::invalid(cmd, "Provide a service name or socket path.").into()),
     };
     let mut topic = None;
     let mut probe = false;
     while !rest.is_empty() {
         rest = match rest {
-            [flag, value, tail @ ..] if flag == "--topic" && topic.is_none() && cmd == "check" => {
+            [flag, value, tail @ ..]
+                if flag == "--topic"
+                    && !value.starts_with("--")
+                    && topic.is_none()
+                    && cmd == "check" =>
+            {
                 topic = Some(value.as_str());
                 tail
             }
@@ -77,11 +118,23 @@ pub(super) fn run(cmd: &str, args: &[String], token: Option<&str>) -> Result<()>
                 probe = true;
                 tail
             }
-            _ => return Err(super::USAGE.into()),
+            _ => {
+                return Err(help::invalid(
+                    cmd,
+                    &format!("Unexpected or incomplete option {:?}.", rest[0]),
+                )
+                .into());
+            }
         };
     }
-    let report = describe(&target, token, cmd == "check", topic, probe)?;
-    println!("{report}");
+    let path = if explicit {
+        PathBuf::from(target)
+    } else {
+        resolve(target)?
+    };
+    let report = describe(&path, token, cmd == "check", topic, probe)
+        .map_err(|err| format!("{cmd} failed for {target:?} ({err})."))?;
+    output.report(&report);
     Ok(())
 }
 

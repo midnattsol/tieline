@@ -39,6 +39,8 @@ Build the CLI from this checkout with `cargo install --path .`. Only the
 persistent coordination server command needs `--features persistence`.
 
 ```sh
+tieline --help
+tieline call --help
 tieline discover
 tieline doctor
 tieline describe myapp
@@ -46,6 +48,13 @@ tieline call myapp list '{"fields":["id","title"]}'
 tieline watch myapp 'item.*'
 tieline check --socket ./myapp.sock --topic 'item.*'
 ```
+
+Run `tieline` for the command list or `tieline help <command>` for worked
+examples. `tieline --version` prints the installed version. Inspection commands,
+`call` and `watch` use a human-readable view in a terminal and compact JSON when
+piped. Use `--json` or `--human` to override detection. `NO_COLOR` disables
+terminal emphasis. Replay, traces and capsules preserve their JSON formats.
+Usage errors return exit code 2. Service and transport failures return 1.
 
 Use a socket path, an unambiguous service name or `tool@pid`. The client
 uses `TIELINE_TOKEN` for one target. Global diagnostics never forward it.

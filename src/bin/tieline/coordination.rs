@@ -1,9 +1,12 @@
 //! Coordination client commands and optional persistent server.
-use super::{Result, USAGE};
+use super::{Result, help};
 use serde_json::{Value, json};
 #[cfg(feature = "persistence")]
 use std::io::Write;
-use std::{env, io};
+use std::{
+    env,
+    io::{self, IsTerminal},
+};
 #[cfg(feature = "persistence")]
 use tieline::{CapabilityScope, Grant, ServerConfig, agents};
 use tieline::{Client, Request};
@@ -70,7 +73,9 @@ fn run_op(
     cursor: Option<u64>,
 ) -> Result<Value> {
     params["session_id"] = json!(session);
-    let mut req = Request::new(op, params).with_token(env::var("TIELINE_TOKEN")?);
+    let mut req = Request::new(op, params).with_token(
+        env::var("TIELINE_TOKEN").map_err(|_| "Set TIELINE_TOKEN to authenticate this session.")?,
+    );
     req.cursor = cursor;
     let reply = Client::new(socket).call(&req)?;
     if let Some(e) = reply.error {
@@ -97,7 +102,20 @@ fn trace(socket: &str, session: &str) -> Result<()> {
 }
 
 pub(super) fn run(args: &[String]) -> Result<()> {
+    let cmd = &args[0];
     match args {
+        #[cfg(not(feature = "persistence"))]
+        [cmd, ..] if cmd == "serve" => Err(help::unavailable().into()),
+        #[cfg(feature = "persistence")]
+        [cmd, _, _] if cmd == "serve" && io::stdin().is_terminal() => {
+            Err(help::invalid(cmd, "Pipe a credential array on stdin.").into())
+        }
+        [cmd, action, _, _]
+            if cmd == "capsule" && action == "import" && io::stdin().is_terminal() =>
+        {
+            Err(help::invalid("capsule import", "Pipe a capsule on stdin.").into())
+        }
+
         [cmd, socket, session] if cmd == "trace" => trace(socket, session),
         [cmd, action, socket, session, task] if cmd == "capsule" && action == "export" => {
             println!(
@@ -128,6 +146,16 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         }
         #[cfg(feature = "persistence")]
         [cmd, socket, dir] if cmd == "serve" => serve(socket.clone(), dir.clone()),
-        _ => Err(USAGE.into()),
+        _ => {
+            let topic = match args {
+                [_, action, ..]
+                    if cmd == "capsule" && matches!(action.as_str(), "import" | "export") =>
+                {
+                    format!("capsule {action}")
+                }
+                _ => cmd.to_string(),
+            };
+            Err(help::invalid(&topic, "Missing or unexpected arguments.").into())
+        }
     }
 }

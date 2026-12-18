@@ -1,72 +1,112 @@
 //! Inspect or call any Tieline endpoint.
 mod coordination;
+mod help;
 mod inspect;
+mod output;
+
+use output::Output;
 use serde_json::json;
 use std::{
     env,
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
+    process::ExitCode,
     time::Duration,
 };
 use tieline::{Client, Request};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const USAGE: &str = concat!(
-    "tieline discover | doctor [TARGET] | describe TARGET | check [--socket] TARGET [--topic TOPIC] [--probe-limit]\n",
-    "tieline watch TARGET [TOPIC] | call TARGET OP [PARAMS_JSON] | call TARGET < request.json\n",
-    "tieline listen SOCKET TOPIC [CURSOR EPOCH] | trace SOCKET SESSION\n",
-    "tieline capsule export SOCKET SESSION TASK | capsule import SOCKET SESSION\n",
-    "tieline serve SOCKET DIRECTORY < credentials.json (requires persistence)\n",
-    "TARGET is a socket path, service name or tool@pid. Set TIELINE_TOKEN for a single target."
-);
-fn main() -> Result<()> {
-    let args: Vec<_> = env::args().skip(1).collect();
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            if e.downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe)
+            {
+                return ExitCode::SUCCESS;
+            }
+            eprintln!("error: {e}");
+            if e.is::<help::Usage>() {
+                ExitCode::from(2)
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+    }
+}
+
+fn run() -> Result<()> {
+    let mut args: Vec<_> = env::args().skip(1).collect();
+    let output = Output::parse(&mut args)?;
+    if help::requested(&args)? {
+        return Ok(());
+    }
     let token = env::var("TIELINE_TOKEN").ok();
+    let cmd = &args[0];
+    for flag in &args[1..] {
+        if flag.starts_with('-')
+            && flag.len() > 1
+            && !(matches!(cmd.as_str(), "doctor" | "check")
+                && matches!(flag.as_str(), "--socket" | "--topic" | "--probe-limit"))
+        {
+            return Err(help::invalid(cmd, &format!("Unknown option {flag:?}.")).into());
+        }
+    }
     match args.as_slice() {
-        [cmd] if matches!(cmd.as_str(), "-h" | "--help" | "help") => {
-            println!("{USAGE}");
-            Ok(())
+        [_] if matches!(cmd.as_str(), "discover" | "doctor") => {
+            inspect::discover(cmd == "doctor", output)
         }
-        [cmd] if matches!(cmd.as_str(), "discover" | "doctor") => {
-            inspect::discover(cmd == "doctor")
+        [_, rest @ ..] if matches!(cmd.as_str(), "check" | "doctor") => {
+            inspect::run(cmd, rest, token.as_deref(), output)
         }
-        [cmd, rest @ ..] if matches!(cmd.as_str(), "check" | "doctor") => {
-            inspect::run(cmd, rest, token.as_deref())
-        }
-        [cmd, target, rest @ ..] if cmd == "watch" && rest.len() <= 1 => {
+        [_, target, rest @ ..] if cmd == "watch" && rest.len() <= 1 => {
             let mut session = Client::new(inspect::resolve(target)?).connect_session()?;
             let topic = rest.first().map_or("*", String::as_str);
             session.subscribe_with_token(&[topic], token.as_deref())?;
+            if output == Output::Human {
+                eprintln!("Watching {topic:?} on {target:?}. Press Ctrl+C to stop.")
+            }
             let mut out = io::stdout().lock();
-            session.listen(|ev| tieline::write_frame(&mut out, &ev).map_err(io::Error::other))?;
+            session.listen(|ev| {
+                if output == Output::Json {
+                    serde_json::to_writer(&mut out, &ev)?;
+                    writeln!(out)?;
+                } else {
+                    let seq = ev.seq.map(|n| format!("#{n}")).unwrap_or_default();
+                    writeln!(out, "{seq:>7}  {}  {}", output::plain(&ev.event), ev.data)?;
+                }
+                out.flush()
+            })?;
             Ok(())
         }
-        [cmd, target, rest @ ..] if cmd == "call" || cmd == "describe" => {
-            let socket = inspect::resolve(target)?;
-            let mut req = match (cmd.as_str(), rest) {
-                ("describe", []) => Request::new("describe", json!({})),
-                ("call", []) => serde_json::from_reader(io::stdin().lock())?,
-                ("call", [op]) => Request::new(op, json!({})),
-                ("call", [op, params]) => Request::new(op, serde_json::from_str(params)?),
-                _ => return Err(USAGE.into()),
-            };
+        [_, target, rest @ ..] if cmd == "call" || cmd == "describe" => {
+            let mut req = request(cmd, rest)?;
             if token.is_some() {
                 req.token = token;
             }
             let timeout = Duration::from_millis(req.timeout_ms.unwrap_or(30000).min(600000) + 2000);
-            let result = Client::new(socket).with_timeout(timeout).call(&req)?;
-            println!("{}", serde_json::to_string(&result)?);
-            if !result.ok {
-                std::process::exit(1);
-            }
-            Ok(())
+            let result = Client::new(inspect::resolve(target)?)
+                .with_timeout(timeout)
+                .call(&req)
+                .map_err(|e| {
+                    format!(
+                        "Cannot call {target:?} ({e}). Run 'tieline discover' to check the target."
+                    )
+                })?;
+            output.reply(result, cmd == "describe")
         }
-        [cmd, socket, topic, rest @ ..] if cmd == "listen" => {
+        [_, socket, topic, rest @ ..] if cmd == "listen" => {
             let (cursor, epoch) = match rest {
                 [] => (0, None),
-                [n, epoch] => (n.parse()?, Some(epoch.as_str())),
-                _ => return Err("expected cursor and epoch".into()),
+                [n, epoch] => (
+                    n.parse().map_err(|_| {
+                        help::invalid(cmd, "Cursor must be a non-negative integer.")
+                    })?,
+                    Some(epoch.as_str()),
+                ),
+                _ => return Err(help::invalid(cmd, "Provide cursor and epoch together.").into()),
             };
-            let mut output = io::stdout().lock();
+            let mut out = io::stdout().lock();
             Client::new(socket).follow(
                 &[topic],
                 cursor,
@@ -74,13 +114,42 @@ fn main() -> Result<()> {
                 token.as_deref(),
                 |epoch, event| {
                     let frame = json!({"epoch":epoch,"frame":event});
-                    writeln!(output, "{frame}")?;
-                    output.flush()?;
+                    writeln!(out, "{frame}")?;
+                    out.flush()?;
                     Ok(true)
                 },
             )?;
             Ok(())
         }
-        _ => coordination::run(&args),
+        _ if matches!(cmd.as_str(), "serve" | "capsule" | "trace") => coordination::run(&args),
+        _ => Err(help::invalid(cmd, "Missing or unexpected arguments.").into()),
     }
+}
+
+fn request(cmd: &str, rest: &[String]) -> Result<Request> {
+    let req = match (cmd, rest) {
+        ("describe", []) => Request::new("describe", json!({})),
+        ("call", []) if !io::stdin().is_terminal() => {
+            let input = io::stdin().lock();
+            serde_json::from_reader(input).map_err(|e| {
+                if e.is_eof() {
+                    help::invalid(cmd, "Provide an operation or pipe a complete JSON request.")
+                } else {
+                    help::invalid(cmd, &format!("Invalid request on stdin ({e})."))
+                }
+            })?
+        }
+        ("call", [op]) => Request::new(op, json!({})),
+        ("call", [op, params]) => Request::new(
+            op,
+            serde_json::from_str(params)
+                .map_err(|e| help::invalid(cmd, &format!("Invalid JSON parameters ({e}).")))?,
+        ),
+        _ => {
+            return Err(
+                help::invalid(cmd, "Expected a target and the arguments shown below.").into(),
+            );
+        }
+    };
+    Ok(req)
 }
