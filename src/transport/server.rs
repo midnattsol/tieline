@@ -422,11 +422,30 @@ fn is_unix_peer_disconnected(stream: &UnixStream) -> bool {
 
     let mut pfd = libc::pollfd {
         fd: stream.as_raw_fd(),
-        events: 0,
+        events: libc::POLLIN,
         revents: 0,
     };
-    let rc = unsafe { libc::poll(&raw mut pfd, 1, 0) };
-    rc > 0 && (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
+    if unsafe { libc::poll(&raw mut pfd, 1, 0) } <= 0 {
+        return false;
+    }
+    if pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+        return true;
+    }
+    // Darwin may report EOF as readability alone. Peek without consuming
+    // a queued request or blocking if a concurrent reader drained it.
+    if pfd.revents & libc::POLLIN == 0 {
+        return false;
+    }
+    let mut byte = 0u8;
+    let n = unsafe {
+        libc::recv(
+            pfd.fd,
+            (&raw mut byte).cast(),
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    n == 0
 }
 
 #[cfg(any(unix, windows))]

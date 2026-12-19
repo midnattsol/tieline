@@ -36,6 +36,8 @@ fn spawn_drop_once_server(
         while !stop_bg.load(Ordering::Acquire) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    // BSD sockets inherit the nonblocking listener flag.
+                    stream.set_nonblocking(false).expect("blocking session");
                     let counts = Arc::clone(&counts);
                     let dropped_once = Arc::clone(&dropped_once);
                     let manifest = manifest.clone();
@@ -133,7 +135,7 @@ fn hub_no_blind_retry_on_write_or_destructive_after_send_but_retries_read_and_id
     // ReadOnly: prime cached session, drop after send -> reconnects, retries, and succeeds.
     assert!(hub.call("svc", &Request::new("ping", json!({}))).ok);
     let ro_resp = hub.call("svc", &Request::new("ro_op", json!({})));
-    assert!(ro_resp.ok);
+    assert!(ro_resp.ok, "{ro_resp:?}");
     assert_eq!(counts.lock().unwrap().get("ro_op").copied(), Some(2));
 
     // Write + idempotent: true -> reconnects, retries, and succeeds.
