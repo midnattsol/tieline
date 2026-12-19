@@ -5,6 +5,7 @@ mod capabilities;
 mod delta;
 mod frames;
 mod grants;
+mod manifest;
 mod projection;
 pub(crate) mod size;
 
@@ -13,9 +14,7 @@ pub use capabilities::Capabilities;
 pub use delta::{
     DeltaSlice, ForwardPage, slice_delta_forward, slice_delta_lines, slice_json_items,
 };
-pub use frames::{
-    ErrorCode, ErrorInfo, Event, Manifest, OpEffect, OpSpec, Request, Response, StreamFrame,
-    WaitCondition,
-};
+pub use frames::{ErrorCode, ErrorInfo, Event, Request, Response, StreamFrame, WaitCondition};
 pub use grants::{CapabilityScope, Grant, GrantTable, unix_now_secs};
+pub use manifest::{Manifest, OpEffect, OpSpec};
 pub use projection::project_fields;

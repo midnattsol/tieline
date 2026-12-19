@@ -43,91 +43,96 @@ fn run() -> Result<()> {
         return Ok(());
     }
     let token = env::var("TIELINE_TOKEN").ok();
-    let cmd = &args[0];
-    for flag in &args[1..] {
+    let cmd = args[0].as_str();
+    let rest = &args[1..];
+    validate_flags(cmd, rest)?;
+    match (cmd, rest) {
+        ("whoami" | "ping" | "access", _) => participant::run(cmd, rest, output),
+        ("discover" | "doctor", []) => inspect::discover(cmd == "doctor", output),
+        ("check" | "doctor", _) => inspect::run(cmd, rest, token.as_deref(), output),
+        ("watch", [target, topics @ ..]) if topics.len() <= 1 => {
+            watch(target, topics, token.as_deref(), output)
+        }
+        ("call" | "describe", [target, args @ ..]) => call(cmd, target, args, token, output),
+        ("listen", [socket, topic, tail @ ..]) => listen(socket, topic, tail, token.as_deref()),
+        ("serve" | "capsule" | "trace", _) => coordination::run(cmd, rest),
+        _ => Err(help::invalid(cmd, "Missing or unexpected arguments.").into()),
+    }
+}
+
+fn validate_flags(cmd: &str, args: &[String]) -> Result<()> {
+    for flag in args {
         if flag.starts_with('-')
             && flag.len() > 1
-            && !(matches!(cmd.as_str(), "doctor" | "check")
+            && !(matches!(cmd, "doctor" | "check")
                 && matches!(flag.as_str(), "--socket" | "--topic" | "--probe-limit"))
         {
             return Err(help::invalid(cmd, &format!("Unknown option {flag:?}.")).into());
         }
     }
-    match args.as_slice() {
-        [_, rest @ ..] if matches!(cmd.as_str(), "whoami" | "ping" | "access") => {
-            participant::run(cmd, rest, output)
-        }
-        [_] if matches!(cmd.as_str(), "discover" | "doctor") => {
-            inspect::discover(cmd == "doctor", output)
-        }
-        [_, rest @ ..] if matches!(cmd.as_str(), "check" | "doctor") => {
-            inspect::run(cmd, rest, token.as_deref(), output)
-        }
-        [_, target, rest @ ..] if cmd == "watch" && rest.len() <= 1 => {
-            let mut session = Client::new(inspect::resolve(target)?).connect_session()?;
-            let topic = rest.first().map_or("*", String::as_str);
-            session.subscribe_with_token(&[topic], token.as_deref())?;
-            if output == Output::Human {
-                eprintln!("Watching {topic:?} on {target:?}. Press Ctrl+C to stop.")
-            }
-            let mut out = io::stdout().lock();
-            session.listen(|ev| {
-                if output == Output::Json {
-                    serde_json::to_writer(&mut out, &ev)?;
-                    writeln!(out)?;
-                } else {
-                    let seq = ev.seq.map(|n| format!("#{n}")).unwrap_or_default();
-                    writeln!(out, "{seq:>7}  {}  {}", output::plain(&ev.event), ev.data)?;
-                }
-                out.flush()
-            })?;
-            Ok(())
-        }
-        [_, target, rest @ ..] if cmd == "call" || cmd == "describe" => {
-            let mut req = request(cmd, rest)?;
-            if token.is_some() {
-                req.token = token;
-            }
-            let timeout = Duration::from_millis(req.timeout_ms.unwrap_or(30000).min(600000) + 2000);
-            let result = Client::new(inspect::resolve(target)?)
-                .with_timeout(timeout)
-                .call(&req)
-                .map_err(|e| {
-                    format!(
-                        "Cannot call {target:?} ({e}). Run 'tieline discover' to check the target."
-                    )
-                })?;
-            output.reply(result, cmd == "describe")
-        }
-        [_, socket, topic, rest @ ..] if cmd == "listen" => {
-            let (cursor, epoch) = match rest {
-                [] => (0, None),
-                [n, epoch] => (
-                    n.parse().map_err(|_| {
-                        help::invalid(cmd, "Cursor must be a non-negative integer.")
-                    })?,
-                    Some(epoch.as_str()),
-                ),
-                _ => return Err(help::invalid(cmd, "Provide cursor and epoch together.").into()),
-            };
-            let mut out = io::stdout().lock();
-            Client::new(socket).follow(
-                &[topic],
-                cursor,
-                epoch,
-                token.as_deref(),
-                |epoch, event| {
-                    let frame = json!({"epoch":epoch,"frame":event});
-                    writeln!(out, "{frame}")?;
-                    out.flush()?;
-                    Ok(true)
-                },
-            )?;
-            Ok(())
-        }
-        _ if matches!(cmd.as_str(), "serve" | "capsule" | "trace") => coordination::run(&args),
-        _ => Err(help::invalid(cmd, "Missing or unexpected arguments.").into()),
+    Ok(())
+}
+
+fn watch(target: &str, rest: &[String], token: Option<&str>, output: Output) -> Result<()> {
+    let mut session = Client::new(inspect::resolve(target)?).connect_session()?;
+    let topic = rest.first().map_or("*", String::as_str);
+    session.subscribe_with_token(&[topic], token)?;
+    if output == Output::Human {
+        eprintln!("Watching {topic:?} on {target:?}. Press Ctrl+C to stop.")
     }
+    let mut out = io::stdout().lock();
+    session.listen(|ev| {
+        if output == Output::Json {
+            serde_json::to_writer(&mut out, &ev)?;
+            writeln!(out)?;
+        } else {
+            let seq = ev.seq.map(|n| format!("#{n}")).unwrap_or_default();
+            writeln!(out, "{seq:>7}  {}  {}", output::plain(&ev.event), ev.data)?;
+        }
+        out.flush()
+    })?;
+    Ok(())
+}
+
+fn call(
+    cmd: &str,
+    target: &str,
+    rest: &[String],
+    token: Option<String>,
+    output: Output,
+) -> Result<()> {
+    let mut req = request(cmd, rest)?;
+    if token.is_some() {
+        req.token = token;
+    }
+    let timeout = Duration::from_millis(req.timeout_ms.unwrap_or(30000).min(600000) + 2000);
+    let result = Client::new(inspect::resolve(target)?)
+        .with_timeout(timeout)
+        .call(&req)
+        .map_err(|e| {
+            format!("Cannot call {target:?} ({e}). Run 'tieline discover' to check the target.")
+        })?;
+    output.reply(result, cmd == "describe")
+}
+
+fn listen(socket: &str, topic: &str, rest: &[String], token: Option<&str>) -> Result<()> {
+    let (cursor, epoch) = match rest {
+        [] => (0, None),
+        [n, epoch] => (
+            n.parse()
+                .map_err(|_| help::invalid("listen", "Cursor must be a non-negative integer."))?,
+            Some(epoch.as_str()),
+        ),
+        _ => return Err(help::invalid("listen", "Provide cursor and epoch together.").into()),
+    };
+    let mut out = io::stdout().lock();
+    Client::new(socket).follow(&[topic], cursor, epoch, token, |epoch, event| {
+        let frame = json!({"epoch":epoch,"frame":event});
+        writeln!(out, "{frame}")?;
+        out.flush()?;
+        Ok(true)
+    })?;
+    Ok(())
 }
 
 fn request(cmd: &str, rest: &[String]) -> Result<Request> {

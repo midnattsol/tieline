@@ -49,40 +49,9 @@ pub struct ReplaySubscription {
 type Authorization = Arc<(Request, PeerCred)>;
 type Filter = dyn Fn(PeerCred, &Request, &Event) -> bool + Send + Sync;
 
-struct Delivery {
-    event: Arc<Event>,
-    // Live subscribers share the wire bytes. History retains only the event.
-    encoded: Option<Arc<OnceLock<Vec<u8>>>>,
-    auth: Option<Authorization>,
-    latest: Option<Arc<str>>,
-}
-
-#[derive(Clone)]
-struct Queue {
-    pending: Arc<Mutex<VecDeque<Delivery>>>,
-    wake: std::sync::mpsc::SyncSender<()>,
-    capacity: usize,
-}
-
-impl Queue {
-    // One wake per slot. Replacing a pending slot reuses its wake, but moves
-    // the newer sequence to the back so checkpoints never skip other topics.
-    fn push(&self, item: Delivery) -> bool {
-        let mut pending = self.pending.lock().unwrap();
-        if item.latest.is_some()
-            && let Some(i) = pending
-                .iter()
-                .position(|p| p.latest == item.latest && p.event.event == item.event.event)
-        {
-            pending.remove(i);
-        } else if pending.len() >= self.capacity || self.wake.try_send(()).is_err() {
-            return false;
-        }
-        pending.push_back(item);
-        true
-    }
-}
-
+mod delivery;
+mod subscriptions;
+use delivery::{Delivery, Queue};
 struct SubscriberEntry {
     auth: Option<Authorization>,
     queue: Option<Queue>,
@@ -287,168 +256,9 @@ impl EventBus {
         self
     }
 
-    /// Disconnects existing subscriptions whose authorization now fails.
-    pub fn revoke_unauthorized(&self) -> usize {
-        let entries = self.entries().clone();
-        let mut removed = 0;
-        for entry in entries {
-            if !self.allowed(&entry.auth) {
-                entry.sender.disconnect();
-                removed += self.unsubscribe_sender(&entry.sender);
-            }
-        }
-        removed
-    }
-
     fn allowed(&self, auth: &Option<Authorization>) -> bool {
         auth.as_ref()
             .is_none_or(|a| self.authorize_subscribe(&a.0, a.1).is_ok())
-    }
-
-    fn queue(&self, sender: &EventSender) -> Option<Queue> {
-        let capacity = self.inner.queue_capacity.load(Ordering::Acquire) as usize;
-        if capacity == 0 {
-            return None;
-        }
-        let (wake, rx) = std::sync::mpsc::sync_channel(capacity);
-        let pending = Arc::new(Mutex::new(VecDeque::<Delivery>::new()));
-        let queue = Queue {
-            pending: pending.clone(),
-            wake,
-            capacity,
-        };
-        let sender = sender.clone();
-        let weak = Arc::downgrade(&self.inner);
-        std::thread::Builder::new()
-            .name("tieline-delivery".into())
-            .spawn(move || {
-                while rx.recv().is_ok() {
-                    let Delivery {
-                        event,
-                        encoded,
-                        auth,
-                        ..
-                    } = pending.lock().unwrap().pop_front().unwrap();
-                    let Some(inner) = weak.upgrade() else {
-                        break;
-                    };
-                    let bus = EventBus { inner };
-                    if !bus.allowed(&auth)
-                        || (bus.accepts(&auth, &event)
-                            && sender
-                                .send_published(&event, bus.publish_timeout(), encoded.as_deref())
-                                .is_err())
-                    {
-                        sender.disconnect();
-                        break;
-                    }
-                }
-            })
-            .ok()?;
-        Some(queue)
-    }
-
-    /// Registers `sender` for `topics` (defaults to `["*"]` when empty).
-    ///
-    /// Returns `None` if the bus is at capacity after pruning disconnected subscribers.
-    pub fn subscribe(&self, sender: &EventSender, topics: Vec<String>) -> Option<Subscription> {
-        self.add(sender, topics, None)
-    }
-
-    fn add(
-        &self,
-        sender: &EventSender,
-        topics: Vec<String>,
-        auth: Option<Authorization>,
-    ) -> Option<Subscription> {
-        let normalized = normalize_topics(topics);
-        let mut entries = self.entries();
-        entries.retain(|e| !e.sender.is_closed());
-        if entries.len() >= self.inner.max_subscribers {
-            return None;
-        }
-        let id = self.inner.next_sub_id.fetch_add(1, Ordering::AcqRel);
-        let queue = entries
-            .iter()
-            .find(|e| e.sender.same_session(sender))
-            .map(|e| e.queue.clone())
-            .unwrap_or_else(|| self.queue(sender));
-        if queue.is_none() && self.inner.queue_capacity.load(Ordering::Acquire) > 0 {
-            return None;
-        }
-        entries.push(Arc::new(SubscriberEntry {
-            queue,
-            auth,
-            id,
-            topics: normalized.clone(),
-            sender: sender.clone(),
-        }));
-        Some(Subscription {
-            id,
-            topics: normalized,
-        })
-    }
-
-    // The transport holds this session's writer until the acknowledgement and
-    // snapshot are flushed. Publishers only hold history while selecting targets.
-    pub(crate) fn register(
-        &self,
-        sender: &EventSender,
-        topics: Vec<String>,
-        req: &Request,
-        peer: PeerCred,
-    ) -> Result<(Response, Vec<Arc<Event>>), Response> {
-        let history = self
-            .inner
-            .history
-            .as_ref()
-            .map(|h| h.lock().unwrap_or_else(PoisonError::into_inner));
-        let epoch = req.params.get("epoch");
-        let mut replay = Vec::new();
-        let topics = normalize_topics(topics);
-        let mut data = serde_json::json!({});
-        if let Some(h) = history.as_ref() {
-            if epoch.is_some_and(|e| e.as_str() != Some(&h.epoch)) {
-                return Err(Response::err(ErrorCode::InvalidRequest, "stream reset"));
-            }
-            let end = self.inner.next_seq.load(Ordering::Relaxed) - 1;
-            let start = req.cursor.unwrap_or(end);
-            if start > end || start < end - h.events.len() as u64 {
-                return Err(Response::err(
-                    ErrorCode::InvalidRequest,
-                    "cursor outside retained history",
-                ));
-            }
-            if req.cursor.is_some() && self.has_active_for(sender) {
-                return Err(Response::err(
-                    ErrorCode::InvalidRequest,
-                    "resume requires a fresh session",
-                ));
-            }
-            replay.extend(
-                h.events
-                    .iter()
-                    .rev()
-                    .take((end - start) as usize)
-                    .rev()
-                    .filter(|e| topics.iter().any(|t| topic_matches(t, &e.event)))
-                    .cloned(),
-            );
-            data = serde_json::json!({"epoch":h.epoch, "head":end,"replayed":replay.len()});
-        } else if req.cursor.is_some() || epoch.is_some() {
-            return Err(Response::err(ErrorCode::InvalidRequest, "replay disabled"));
-        }
-        let sub = self
-            .add(sender, topics, Some(Arc::new((req.clone(), peer))))
-            .ok_or_else(|| Response::err(ErrorCode::Busy, "too many active subscribers"))?;
-        drop(history);
-        if !replay.is_empty() {
-            replay.retain(|e| self.visible(peer, req, e));
-            data["replayed"] = replay.len().into();
-        }
-        data["subscription_id"] = sub.id.into();
-        data["topics"] = sub.topics.into();
-        Ok((Response::ok(data), replay))
     }
 
     fn entries(&self) -> std::sync::MutexGuard<'_, Vec<Arc<SubscriberEntry>>> {
@@ -456,42 +266,6 @@ impl EventBus {
             .entries
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn remove_matching(&self, matches: impl Fn(&SubscriberEntry) -> bool) -> usize {
-        let mut entries = self.entries();
-        let before = entries.len();
-        entries.retain(|e| !matches(e));
-        before - entries.len()
-    }
-
-    /// Remove a subscription by ID.
-    pub fn unsubscribe(&self, id: u64) -> bool {
-        self.remove_matching(|e| e.id == id) > 0
-    }
-
-    pub(crate) fn unsubscribe_for_sender(&self, sender: &EventSender, id: u64) -> bool {
-        self.remove_matching(|e| e.id == id && e.sender.same_session(sender)) > 0
-    }
-
-    /// Remove all subscriptions owned by a disconnecting session.
-    pub fn unsubscribe_sender(&self, sender: &EventSender) -> usize {
-        self.remove_matching(|e| e.sender.same_session(sender))
-    }
-
-    /// Returns `true` if `sender` currently holds at least one active subscription.
-    pub(crate) fn has_active_for(&self, sender: &EventSender) -> bool {
-        let entries = self.entries();
-        entries
-            .iter()
-            .any(|e| !e.sender.is_closed() && e.sender.same_session(sender))
-    }
-
-    /// Returns the current number of non-closed subscriptions.
-    pub fn subscriber_count(&self) -> usize {
-        let mut entries = self.entries();
-        entries.retain(|e| !e.sender.is_closed());
-        entries.len()
     }
 }
 

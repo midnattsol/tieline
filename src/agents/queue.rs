@@ -40,6 +40,43 @@ pub(super) struct Job {
 }
 
 impl Job {
+    // Replayed completions return the existing job without notifying subscribers again.
+    fn apply_claim(
+        &mut self,
+        who: &Identity,
+        op: &str,
+        p: &Value,
+        time: u64,
+        detail: &str,
+    ) -> Result<bool, Response> {
+        if self.worker.as_ref() != Some(&who.agent) || p["fence"].as_u64() != Some(self.fence) {
+            return Err(denied());
+        }
+        if op == "task.complete" && self.state == "done" && self.detail == detail {
+            return Ok(false);
+        }
+        if self.state != "running" || self.deadline <= time {
+            return Err(invalid("inactive claim"));
+        }
+        match op {
+            "task.heartbeat" => {
+                self.deadline = registry::expiry(p)?;
+                if !detail.is_empty() {
+                    self.detail = detail.into();
+                }
+            }
+            "task.complete" => {
+                self.state = "done".into();
+                self.detail = detail.into();
+                self.finished = time;
+                self.deadline = 0;
+            }
+            "task.fail" | "task.abandon" => self.fail(time, detail.into()),
+            _ => return Err(missing()),
+        }
+        Ok(true)
+    }
+
     fn fail(&mut self, time: u64, detail: String) {
         self.detail = detail;
         self.deadline = 0;
@@ -271,30 +308,8 @@ impl Conversation {
             job.worker = None;
             job.finished = 0;
         } else {
-            if job.worker.as_ref() != Some(&who.agent) || p["fence"].as_u64() != Some(job.fence) {
-                return Err(denied());
-            }
-            if req.op == "task.complete" && job.state == "done" && job.detail == detail {
+            if !job.apply_claim(who, &req.op, &p, time, detail)? {
                 return Ok(json!(job));
-            }
-            if job.state != "running" || job.deadline <= time {
-                return Err(invalid("inactive claim"));
-            }
-            match req.op.as_str() {
-                "task.heartbeat" => {
-                    job.deadline = registry::expiry(&p)?;
-                    if !detail.is_empty() {
-                        job.detail = detail.into();
-                    }
-                }
-                "task.complete" => {
-                    job.state = "done".into();
-                    job.detail = detail.into();
-                    job.finished = time;
-                    job.deadline = 0;
-                }
-                "task.fail" | "task.abandon" => job.fail(time, detail.into()),
-                _ => return Err(missing()),
             }
         }
         job.emit(&who.session_id, self.tasks.get_mut(id).unwrap(), out);

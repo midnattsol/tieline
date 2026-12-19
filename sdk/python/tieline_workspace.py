@@ -25,6 +25,71 @@ def save(path, data):
     os.replace(file.name, path)
 
 
+def begin(parser, root, record, head):
+    if record.exists():
+        parser.error("transaction exists")
+    branch = git(root, "symbolic-ref", "HEAD")
+    parent = Path(tempfile.mkdtemp(prefix="tieline-"))
+    tree = parent / "work"
+    git(root, "worktree", "add", "--detach", str(tree), head)
+    save(record, dict(base=head, tree=str(tree), branch=branch))
+    print(tree)
+
+
+def load_transaction(parser, root, record):
+    meta = json.loads(record.read_text())
+    tree = Path(meta["tree"])
+    if tree.resolve() != Path(git(tree, "rev-parse", "--show-toplevel")).resolve():
+        parser.error("unexpected worktree")
+    if Path(git(tree, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve() != Path(
+            git(root, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve():
+        parser.error("worktree belongs to another repository")
+    return meta, tree
+
+
+def propose(parser, record, meta, tree, transaction_id):
+    base = meta["base"]
+    git(tree, "add", "-A")
+    if git(tree, "diff", "--cached", "--name-only"):
+        git(tree, "commit", "-m", "Proposal " + transaction_id)
+    tip = git(tree, "rev-parse", "HEAD")
+    git(tree, "merge-base", "--is-ancestor", base, tip)
+    if tip == base:
+        parser.error("empty proposal")
+    meta.update(proposal=tip, validated=None)
+    save(record, meta)
+    print(tip)
+
+
+def rollback(parser, root, record, meta, tree, tip):
+    base = meta["base"]
+    clean(tree)
+    if tip not in (base, meta.get("proposal")):
+        parser.error("worktree has unreviewed commits")
+    if git(tree, "ls-files", "--others", "--ignored", "--exclude-standard"):
+        parser.error("remove or preserve ignored artifacts first")
+    if tip != base:
+        # Keep proposed commits reachable after discarding the checkout.
+        git(root, "update-ref", "refs/tieline/archive/" + tip, tip)
+    git(root, "worktree", "remove", str(tree))
+    record.unlink()
+    tree.parent.rmdir()
+
+
+def validate(parser, record, meta, tree, tip, command):
+    if not command:
+        parser.error("provide a validation executable and arguments")
+    meta["validated"] = None
+    save(record, meta)
+    subprocess.run(command, cwd=tree, check=True,
+                   env={k: v for k, v in os.environ.items() if not k.startswith("TIELINE_")})
+    clean(tree)
+    if git(tree, "rev-parse", "HEAD") != tip:
+        parser.error("revision changed during validation")
+    meta["validated"] = tip
+    save(record, meta)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("op", choices=["begin", "propose", "diff", "validate", "commit", "rollback"])
@@ -40,65 +105,22 @@ def main():
     op = options.op
     head = git(root, "rev-parse", "HEAD")
     if op == "begin":
-        if record.exists():
-            parser.error("transaction exists")
-        branch = git(root, "symbolic-ref", "HEAD")
-        parent = Path(tempfile.mkdtemp(prefix="tieline-"))
-        tree = parent / "work"
-        git(root, "worktree", "add", "--detach", str(tree), head)
-        save(record, dict(base=head, tree=str(tree), branch=branch))
-        print(tree)
-        return
-    meta = json.loads(record.read_text())
-    tree = Path(meta["tree"])
-    if tree.resolve() != Path(git(tree, "rev-parse", "--show-toplevel")).resolve():
-        parser.error("unexpected worktree")
-    if Path(git(tree, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve() != Path(
-            git(root, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve():
-        parser.error("worktree belongs to another repository")
+        return begin(parser, root, record, head)
+    meta, tree = load_transaction(parser, root, record)
     base = meta["base"]
     tip = git(tree, "rev-parse", "HEAD")
     if op == "propose":
-        git(tree, "add", "-A")
-        if git(tree, "diff", "--cached", "--name-only"):
-            git(tree, "commit", "-m", "Proposal " + options.id)
-        tip = git(tree, "rev-parse", "HEAD")
-        git(tree, "merge-base", "--is-ancestor", base, tip)
-        if tip == base:
-            parser.error("empty proposal")
-        meta.update(proposal=tip, validated=None)
-        save(record, meta)
-        print(tip)
+        propose(parser, record, meta, tree, options.id)
     elif op == "diff":
         print(git(tree, "diff", "--no-ext-diff", base))
     elif op == "rollback":
-        clean(tree)
-        if tip not in (base, meta.get("proposal")):
-            parser.error("worktree has unreviewed commits")
-        if git(tree, "ls-files", "--others", "--ignored", "--exclude-standard"):
-            parser.error("remove or preserve ignored artifacts first")
-        if tip != base:
-            # Keep proposed commits reachable after discarding the checkout.
-            git(root, "update-ref", "refs/tieline/archive/" + tip, tip)
-        git(root, "worktree", "remove", str(tree))
-        record.unlink()
-        tree.parent.rmdir()
+        rollback(parser, root, record, meta, tree, tip)
     else:
         clean(tree)
         if tip != meta.get("proposal"):
             parser.error("propose the current revision first")
         if op == "validate":
-            if not options.args:
-                parser.error("provide a validation executable and arguments")
-            meta["validated"] = None
-            save(record, meta)
-            subprocess.run(options.args, cwd=tree, check=True,
-                           env={k: v for k, v in os.environ.items() if not k.startswith("TIELINE_")})
-            clean(tree)
-            if git(tree, "rev-parse", "HEAD") != tip:
-                parser.error("revision changed during validation")
-            meta["validated"] = tip
-            save(record, meta)
+            validate(parser, record, meta, tree, tip, options.args)
         elif op == "commit":
             clean(root)
             if options.args != [tip] or meta.get("validated") != tip:

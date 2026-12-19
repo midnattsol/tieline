@@ -67,80 +67,8 @@ impl Drop for Fixture {
     }
 }
 
-#[test]
-fn handoff_checks_revision_and_recipient() {
-    let f = Fixture::new("transfer");
-    f.task(0, "active");
-    let mut offer = json!({"id":"h","task":"t","to":"b","revision":1,"objective":"ship","decisions":["no dependencies"]});
-    f.call("a", "handoff", offer.clone());
-    let id = json!({"id":"h"});
-    assert_eq!(f.fail("c", "handoff.get", id.clone()), ErrorCode::Denied);
-    assert_eq!(f.fail("a", "handoff.accept", id.clone()), ErrorCode::Denied);
-    assert_eq!(
-        f.call("b", "agent.snapshot", json!({}))["handoffs"],
-        json!(["h"])
-    );
-    f.task(1, "active");
-    assert_eq!(
-        f.fail("b", "handoff.accept", id.clone()),
-        ErrorCode::InvalidRequest
-    );
-    f.call("a", "handoff.cancel", id);
-    offer["revision"] = json!(2);
-    offer["id"] = json!("next");
-    f.call("a", "handoff", offer);
-    f.call(
-        "a",
-        "lease.acquire",
-        json!({"resource":"parser.rs","ttl_ms":10000}),
-    );
-    for _ in 0..2 {
-        f.call("b", "handoff.accept", json!({"id":"next"}));
-    }
-    let task = f.call("b", "task.get", json!({"id":"t"}));
-    assert_eq!(task["owner"], "b");
-    assert_eq!(task["task"]["revision"], 3);
-    assert_eq!(
-        f.fail("a", "task.update", task["task"].clone()),
-        ErrorCode::Denied
-    );
-    f.call(
-        "b",
-        "lease.acquire",
-        json!({"resource":"parser.rs","ttl_ms":10000}),
-    );
-}
-
-#[test]
-fn resource_read_is_scoped_chunked_and_utf8_safe() {
-    let f = Fixture::new("ref");
-    let meta = f.call(
-        "a",
-        "resource.put",
-        json!({"id":"log","readers":["b"],"text":"a🐈","more":true}),
-    );
-    let key = json!({"ref":meta["ref"]});
-    assert_eq!(
-        f.fail("b", "resource.read", key.clone()),
-        ErrorCode::NotFound
-    );
-    let next = f.request("a", "resource.put", json!({"id":"log","text":"z"}));
-    assert!(!f.send(next.clone()).ok);
-    assert!(f.send(next.with_cursor(5)).ok);
-    assert_eq!(
-        f.fail("c", "resource.info", key.clone()),
-        ErrorCode::NotFound
-    );
-    let read = f.request("b", "resource.read", key);
-    let page = f.send(read.clone().with_max_bytes(4));
-    assert_eq!(page.data.unwrap()["text"], "a");
-    assert_eq!(page.cursor, Some(1));
-    assert!(!f.send(read.clone().with_cursor(2)).ok);
-    assert!(!f.send(read.clone().with_cursor(1).with_max_bytes(2)).ok);
-    assert_eq!(f.send(read.with_cursor(1)).data.unwrap()["text"], "🐈z");
-    f.task(0, "active");
-    assert_eq!(f.fail("a","handoff",json!({"id":"h","to":"c","revision":1,"task":"t","objective":"ship","refs":[meta["ref"]]})),ErrorCode::Denied);
-}
+#[path = "coordination/handoff.rs"]
+mod handoff;
 
 #[test]
 fn leased_resource_expires_and_old_fence_cannot_release_new_owner() {
@@ -316,80 +244,6 @@ fn wait_preserves_sequence_across_alternatives_and_snapshot_subscription() {
 }
 
 #[test]
-fn jobs_enforce_dependencies_priorities_and_fences() {
-    let f = Fixture::new("jobs");
-    let spec =
-        json!({"id":"build","objective":"build","priority":5,"max_attempts":2,"backoff_ms":10});
-    for _ in 0..2 {
-        f.call("a", "task.enqueue", spec.clone());
-    }
-    f.call(
-        "a",
-        "task.enqueue",
-        json!({"id":"deploy","objective":"deploy","depends":["build"],"priority":99}),
-    );
-    assert_eq!(
-        f.fail(
-            "a",
-            "task.enqueue",
-            json!({"id":"cycle","depends":["cycle"],"objective":"no"})
-        ),
-        ErrorCode::InvalidRequest
-    );
-    let first = f.call("b", "task.claim", json!({"ttl_ms":80}));
-    assert_eq!(first["spec"]["id"], "build");
-    assert_eq!(
-        f.fail("c", "task.claim", json!({"ttl_ms":1000})),
-        ErrorCode::NotFound
-    );
-    f.call(
-        "b",
-        "task.heartbeat",
-        json!({"id":"build","ttl_ms":40,"fence":first["fence"]}),
-    );
-    let wait = f
-        .request(
-            "c",
-            "wait",
-            json!({"any":[{"task":"build","status":"queued"}]}),
-        )
-        .with_timeout_ms(2000);
-    assert!(f.send(wait).ok);
-    let second = f.call("c", "task.claim", json!({"ttl_ms":2000}));
-    assert_eq!(second["attempt"], 2);
-    assert_eq!(
-        f.fail(
-            "b",
-            "task.complete",
-            json!({"id":"build","fence":first["fence"]})
-        ),
-        ErrorCode::Denied
-    );
-    f.call(
-        "c",
-        "task.fail",
-        json!({"id":"build","fence":second["fence"],"detail":"compiler"}),
-    );
-    assert_eq!(
-        f.call("a", "task.queue", json!({"status":"dead"}))["ids"],
-        json!(["build"])
-    );
-    f.call("a", "task.retry", json!({"id":"build"}));
-    let third = f.call("b", "task.claim", json!({"ttl_ms":1000}));
-    for _ in 0..2 {
-        f.call(
-            "b",
-            "task.complete",
-            json!({"id":"build","fence":third["fence"]}),
-        );
-    }
-    assert_eq!(
-        f.call("c", "task.claim", json!({"ttl_ms":2000}))["spec"]["id"],
-        "deploy"
-    );
-}
-
-#[test]
 fn capsules_exclude_credentials_and_context_respects_budget() {
     let f = Fixture::new("capsule");
     f.task(0, "active");
@@ -452,8 +306,11 @@ fn revoke_closes_subscriber_and_hello_negotiates() {
     let mut s = f.client.connect_session().unwrap();
     s.subscribe_from(&["agent.work.b.*"], 0, None, Some("b"))
         .unwrap();
+    s.subscribe_with_token(&["agent.work.b.*"], Some("b"))
+        .unwrap();
     enabled.store(false, Ordering::Release);
-    assert_eq!(server.revoke_unauthorized(), 1);
+    assert_eq!(server.revoke_unauthorized(), 2);
+    assert_eq!(server.revoke_unauthorized(), 0);
     assert!(
         s.read_event_timeout(Duration::from_secs(1))
             .unwrap()
@@ -481,66 +338,11 @@ fn revoke_closes_subscriber_and_hello_negotiates() {
     );
 }
 
-#[test]
-fn claims_are_idempotent_concurrent_and_prunable() {
-    let f = Fixture::new("claims");
-    for id in ["one", "two", "three"] {
-        f.call(
-            "a",
-            "task.enqueue",
-            json!({"id":id,"objective":"test","priority":if id=="one"{10}else{1}}),
-        );
-    }
-    let params = json!({"ttl_ms":5000,"key":"stable"});
-    let job = f.call("b", "task.claim", params.clone());
-    assert_eq!(job["spec"]["id"], "one");
-    assert_eq!(f.call("b", "task.claim", params.clone()), job);
-    f.call("b", "task.claim", json!({"ttl_ms":5000}));
-    assert_eq!(
-        f.fail("b", "task.claim", json!({"ttl_ms":5000})),
-        ErrorCode::Busy
-    );
-    f.call(
-        "b",
-        "task.complete",
-        json!({"id":"one","fence":job["fence"]}),
-    );
-    assert_eq!(f.fail("b", "task.claim", params), ErrorCode::InvalidRequest);
-    let cutoff = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64;
-    assert_eq!(
-        f.call("c", "maintenance.prune", json!({"before_ms":cutoff}))["jobs"],
-        0
-    );
-    assert_eq!(
-        f.call("a", "maintenance.prune", json!({"before_ms":cutoff}))["jobs"],
-        1
-    );
-    std::thread::scope(|s| {
-        let workers: Vec<_> = ["c", "d", "e", "f"]
-            .iter()
-            .map(|name| {
-                s.spawn(|| {
-                    f.send(f.request(name, "task.claim", json!({"ttl_ms":5000})))
-                        .ok
-                })
-            })
-            .collect();
-        assert_eq!(
-            workers
-                .into_iter()
-                .map(|w| w.join().unwrap())
-                .filter(|ok| *ok)
-                .count(),
-            1
-        );
-    });
-}
-
 #[path = "coordination/wake.rs"]
 mod wake;
 
 #[path = "coordination/access.rs"]
 mod access;
+
+#[path = "coordination/jobs.rs"]
+mod jobs;

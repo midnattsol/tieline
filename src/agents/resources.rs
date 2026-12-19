@@ -45,77 +45,82 @@ impl Conversation {
         }
     }
 
+    fn put_resource(&mut self, who: &Identity, req: &Request, limit: usize) -> ResultData {
+        let p = &req.params;
+        let id = p["id"]
+            .as_str()
+            .filter(|s| valid(s))
+            .ok_or_else(|| invalid("invalid resource id"))?;
+        let key = format!("tieline://{}/{id}", who.session_id);
+        let text = p["text"].as_str().ok_or_else(|| invalid("expected text"))?;
+        let start = req.cursor.unwrap_or(0);
+        let current = self.resources.get(&key).map_or(0, |r| r.text.len());
+        let owned = self
+            .resources
+            .values()
+            .filter(|r| r.owner == who.agent)
+            .map(|r| r.text.len())
+            .sum::<usize>();
+        if owned + text.len() > 8 * 1024 * 1024
+            || current + text.len() > 8 * 1024 * 1024
+            || self.resources.values().map(|r| r.text.len()).sum::<usize>() + text.len()
+                > 16 * 1024 * 1024
+        {
+            return Err(full());
+        }
+        let sealed = match p.get("more") {
+            Some(v) => !v.as_bool().ok_or_else(|| invalid("invalid more"))?,
+            None => true,
+        };
+        if !self.resources.contains_key(&key) {
+            if start != 0 {
+                return Err(invalid("invalid offset"));
+            }
+            if self.resources.len() >= limit {
+                return Err(full());
+            }
+            let readers: Vec<String> = parse(p.get("readers").cloned().unwrap_or(json!([])))?;
+            let summary = p["summary"].as_str().unwrap_or_default();
+            if readers.iter().any(|a| !valid(a)) || summary.len() > 1024 {
+                return Err(invalid("invalid readers or summary"));
+            }
+            self.resources.insert(
+                key.clone(),
+                Resource {
+                    owner: who.agent.clone(),
+                    summary: summary.into(),
+                    readers,
+                    text: String::new(),
+                    #[cfg(feature = "persistence")]
+                    append_from: 0,
+                    sealed: false,
+                    updated_ms: 0,
+                },
+            );
+        }
+        let r = &self.resources[&key];
+        if r.owner != who.agent {
+            return Err(denied());
+        }
+        if r.sealed || start != r.text.len() as u64 {
+            return Err(invalid("sealed or stale offset"));
+        }
+
+        let r = self.resources.get_mut(&key).unwrap();
+        #[cfg(feature = "persistence")]
+        {
+            r.append_from = r.text.len();
+        }
+        r.updated_ms = registry::now();
+        r.text.push_str(text);
+        r.sealed = sealed;
+        Ok(r.info(&key))
+    }
+
     pub(super) fn resource(&mut self, who: &Identity, req: Request, limit: usize) -> ResultData {
         let p = &req.params;
         if req.op == "resource.put" {
-            let id = p["id"]
-                .as_str()
-                .filter(|s| valid(s))
-                .ok_or_else(|| invalid("invalid resource id"))?;
-            let key = format!("tieline://{}/{id}", who.session_id);
-            let text = p["text"].as_str().ok_or_else(|| invalid("expected text"))?;
-            let start = req.cursor.unwrap_or(0);
-            let current = self.resources.get(&key).map_or(0, |r| r.text.len());
-            let owned = self
-                .resources
-                .values()
-                .filter(|r| r.owner == who.agent)
-                .map(|r| r.text.len())
-                .sum::<usize>();
-            if owned + text.len() > 8 * 1024 * 1024
-                || current + text.len() > 8 * 1024 * 1024
-                || self.resources.values().map(|r| r.text.len()).sum::<usize>() + text.len()
-                    > 16 * 1024 * 1024
-            {
-                return Err(full());
-            }
-            let sealed = match p.get("more") {
-                Some(v) => !v.as_bool().ok_or_else(|| invalid("invalid more"))?,
-                None => true,
-            };
-            if !self.resources.contains_key(&key) {
-                if start != 0 {
-                    return Err(invalid("invalid offset"));
-                }
-                if self.resources.len() >= limit {
-                    return Err(full());
-                }
-                let readers: Vec<String> = parse(p.get("readers").cloned().unwrap_or(json!([])))?;
-                let summary = p["summary"].as_str().unwrap_or_default();
-                if readers.iter().any(|a| !valid(a)) || summary.len() > 1024 {
-                    return Err(invalid("invalid readers or summary"));
-                }
-                self.resources.insert(
-                    key.clone(),
-                    Resource {
-                        owner: who.agent.clone(),
-                        summary: summary.into(),
-                        readers,
-                        text: String::new(),
-                        #[cfg(feature = "persistence")]
-                        append_from: 0,
-                        sealed: false,
-                        updated_ms: 0,
-                    },
-                );
-            }
-            let r = &self.resources[&key];
-            if r.owner != who.agent {
-                return Err(denied());
-            }
-            if r.sealed || start != r.text.len() as u64 {
-                return Err(invalid("sealed or stale offset"));
-            }
-
-            let r = self.resources.get_mut(&key).unwrap();
-            #[cfg(feature = "persistence")]
-            {
-                r.append_from = r.text.len();
-            }
-            r.updated_ms = registry::now();
-            r.text.push_str(text);
-            r.sealed = sealed;
-            return Ok(r.info(&key));
+            return self.put_resource(who, &req, limit);
         }
         let key = p["ref"].as_str().ok_or_else(missing)?;
         let r = self

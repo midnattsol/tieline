@@ -4,8 +4,10 @@ use serde_json::json;
 use std::env;
 use tieline::{Client, Request};
 
-pub(super) fn run(cmd: &str, args: &[String], output: Output) -> Result<()> {
-    let (op, mut params, peer) = match (cmd, args) {
+type Action<'a> = (String, serde_json::Value, Option<(&'static str, &'a str)>);
+
+fn action<'a>(cmd: &str, args: &'a [String]) -> Result<Action<'a>> {
+    Ok(match (cmd, args) {
         ("whoami", []) => ("agent.identity".into(), json!({}), None),
         ("ping", [to, id]) => ("agent.ping".into(), json!({"id":id}), Some(("to", to))),
         ("access", [op, rest @ ..]) if op == "list" && rest.len() <= 1 => {
@@ -34,7 +36,11 @@ pub(super) fn run(cmd: &str, args: &[String], output: Output) -> Result<()> {
             )
         }
         _ => return Err(help::invalid(cmd, "Missing or unexpected arguments.").into()),
-    };
+    })
+}
+
+pub(super) fn run(cmd: &str, args: &[String], output: Output) -> Result<()> {
+    let (op, mut params, peer) = action(cmd, args)?;
     let socket = env::var_os("TIELINE_SOCKET").ok_or("Set TIELINE_SOCKET.")?;
     let token = env::var("TIELINE_TOKEN").map_err(|_| "Set TIELINE_TOKEN.")?;
     let mut client = Client::new(socket).connect_session()?;

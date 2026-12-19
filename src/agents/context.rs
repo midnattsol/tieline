@@ -94,14 +94,7 @@ impl Conversation {
     }
 }
 
-fn budget(capsule: Capsule, p: &Value) -> ResultData {
-    let max = p["max_tokens"]
-        .as_u64()
-        .unwrap_or(capsule.notes.max_tokens.unwrap_or(1500) as u64);
-    let scale = p["bytes_per_token"].as_u64().unwrap_or(3);
-    if !(1..=8).contains(&scale) || !(1..=100000).contains(&max) {
-        return Err(invalid("invalid context budget"));
-    }
+fn priorities(p: &Value) -> Result<(u64, Vec<String>), Response> {
     let level = p["level"].as_u64().unwrap_or(4);
     let groups: &[&[&str]] = &[
         &["id", "status", "revision"],
@@ -124,6 +117,18 @@ fn budget(capsule: Capsule, p: &Value) -> ResultData {
             keys.push((*k).into());
         }
     }
+    Ok((level, keys))
+}
+
+fn budget(capsule: Capsule, p: &Value) -> ResultData {
+    let max = p["max_tokens"]
+        .as_u64()
+        .unwrap_or(capsule.notes.max_tokens.unwrap_or(1500) as u64);
+    let scale = p["bytes_per_token"].as_u64().unwrap_or(3);
+    if !(1..=8).contains(&scale) || !(1..=100000).contains(&max) {
+        return Err(invalid("invalid context budget"));
+    }
+    let (level, keys) = priorities(p)?;
     let mut fields = json!(capsule.notes);
     if let Value::Object(task) = json!(capsule.task) {
         fields.as_object_mut().unwrap().extend(task);

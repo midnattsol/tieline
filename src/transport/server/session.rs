@@ -181,68 +181,70 @@ where
 
     fn run(&self, reader: &mut impl io::BufRead, events: &EventSender, peer: PeerCred) {
         let event_bus = self.bus.as_ref();
-        let in_flight = &self.in_flight;
         // Register once on the first cancellable request. A connection used
         // only for sending cancel frames never enters the search set.
         let mut registration = None;
         let _cleanup = SessionCleanupGuard { events, event_bus };
         let mut scratch = Vec::new();
-        loop {
-            match framing::read_line(reader, self.max_line, &mut scratch) {
-                Ok(Some(line)) => {
-                    if line.trim().is_empty() {
+        while let Some(incoming) = self.next_request(reader, events, &mut scratch) {
+            let resp = match incoming {
+                Err(e) => Response::err(ErrorCode::InvalidRequest, format!("invalid json: {e}")),
+                Ok(req) => match (req.op.as_str(), event_bus) {
+                    ("cancel", _) => handle_cancel_request(&req, peer, &self.in_flight),
+                    ("subscribe", Some(bus)) => {
+                        if subscribe(&req, peer, events, bus, &mut scratch).is_err() {
+                            break;
+                        }
                         continue;
                     }
-                    let resp = match serde_json::from_str::<Request>(&line) {
-                        Ok(req) if req.op == "cancel" => {
-                            handle_cancel_request(&req, peer, in_flight)
-                        }
-                        Ok(req) => {
-                            if let Some(bus) = event_bus
-                                && req.op == "subscribe"
-                            {
-                                if subscribe(&req, peer, events, bus, &mut scratch).is_err() {
-                                    break;
-                                }
-                                continue;
-                            } else if let Some(bus) = event_bus
-                                && req.op == "unsubscribe"
-                            {
-                                unsubscribe(&req, events, bus)
-                            } else {
-                                let req_id = req.id;
-                                if req_id.is_some() {
-                                    registration.get_or_insert_with(|| {
-                                        in_flight.register(peer.pid, &events.active_cancel)
-                                    });
-                                }
-                                let _guard = events.active_cancel.begin(req_id);
-                                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    (self.handler)(req, peer, events)
-                                })) {
-                                    Ok(r) => r.with_id(req_id),
-                                    Err(_) => {
-                                        Response::err(ErrorCode::Internal, "handler panicked")
-                                            .with_id(req_id)
-                                    }
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            Response::err(ErrorCode::InvalidRequest, format!("invalid json: {e}"))
-                        }
-                    };
-                    if events.send_response_using(&resp, &mut scratch).is_err() {
-                        break;
-                    }
-                }
-                Ok(None) => break,
+                    ("unsubscribe", Some(bus)) => unsubscribe(&req, events, bus),
+                    _ => self.invoke(req, peer, events, &mut registration),
+                },
+            };
+            if events.send_response_using(&resp, &mut scratch).is_err() {
+                break;
+            }
+        }
+    }
+
+    fn invoke<'a>(
+        &'a self,
+        req: Request,
+        peer: PeerCred,
+        events: &'a EventSender,
+        registration: &mut Option<cancellation::Registration<'a>>,
+    ) -> Response {
+        let req_id = req.id;
+        if req_id.is_some() {
+            registration
+                .get_or_insert_with(|| self.in_flight.register(peer.pid, &events.active_cancel));
+        }
+        let _guard = events.active_cancel.begin(req_id);
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            (self.handler)(req, peer, events)
+        })) {
+            Ok(r) => r.with_id(req_id),
+            Err(_) => Response::err(ErrorCode::Internal, "handler panicked").with_id(req_id),
+        }
+    }
+
+    fn next_request(
+        &self,
+        reader: &mut impl io::BufRead,
+        events: &EventSender,
+        scratch: &mut Vec<u8>,
+    ) -> Option<Result<Request, serde_json::Error>> {
+        loop {
+            match framing::read_line(reader, self.max_line, scratch) {
+                Ok(Some(line)) if line.trim().is_empty() => continue,
+                Ok(Some(line)) => return Some(serde_json::from_str(&line)),
+                Ok(None) => return None,
                 Err(TransportError::FrameTooLarge(limit)) => {
                     let _ = events.send_response(&Response::err(
                         ErrorCode::InvalidRequest,
                         format!("request exceeds {limit} byte limit"),
                     ));
-                    break;
+                    return None;
                 }
                 Err(TransportError::Io(e))
                     if matches!(
@@ -250,11 +252,14 @@ where
                         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
                     ) && !self.shutdown.load(Ordering::Acquire)
                         && !events.is_closed()
-                        && event_bus.is_some_and(|bus| bus.has_active_for(events)) =>
+                        && self
+                            .bus
+                            .as_ref()
+                            .is_some_and(|bus| bus.has_active_for(events)) =>
                 {
                     continue;
                 }
-                Err(_) => break,
+                Err(_) => return None,
             }
         }
     }

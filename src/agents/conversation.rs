@@ -58,26 +58,7 @@ impl Conversation {
         msg: Message,
         limit: usize,
     ) -> ResultData {
-        if (kind == "signal") != msg.event.is_some()
-            || msg.event.as_ref().is_some_and(|e| {
-                e.len() > 128
-                    || ["agent.", "task.", "lease."]
-                        .iter()
-                        .any(|prefix| e.starts_with(prefix))
-                    || !e.split('.').all(valid)
-            })
-        {
-            return Err(invalid("expected a dotted event name only for signals"));
-        }
-        if !valid(&msg.id)
-            || !valid(&msg.to)
-            || (kind != "ping" && msg.text.trim().is_empty())
-            || (kind == "answer") != msg.reply_to.is_some()
-        {
-            return Err(invalid(
-                "expected id, to, text and reply_to only for answers",
-            ));
-        }
+        msg.validate(kind)?;
         if let Some(old) = self.messages.get(&msg.id) {
             return if old.from == who.agent && old.kind == kind && old.message == msg {
                 Ok(old.receipt())
@@ -178,7 +159,37 @@ impl Conversation {
             .insert(task.id.clone(), (who.agent.clone(), task));
         Ok(result)
     }
-    pub(super) fn handle(
+
+    fn prune(&mut self, who: &Identity, out: &mut Vec<Event>, params: &Value) -> ResultData {
+        let before = params["before_ms"]
+            .as_u64()
+            .filter(|n| *n <= registry::now())
+            .ok_or_else(|| invalid("invalid cutoff"))?;
+        let count = self.prune_jobs(who, before);
+        if count > 0 {
+            out.push(change(
+                &who.session_id,
+                "task.pruned",
+                json!({"count":count}),
+            ));
+        }
+        let old = self.messages.len();
+        self.messages.retain(|_, r| {
+            r.from != who.agent
+                || r.created_ms > before
+                || !r.delivered
+                || matches!(r.kind.as_str(), "question" | "answer")
+        });
+        if let Some(count) = self.sender_counts.get_mut(&who.agent) {
+            *count -= old - self.messages.len();
+        }
+        let drafts = self.prune_drafts(who, before);
+        Ok(
+            json!({"grants":self.prune_access(who,before),"jobs":count,"messages":old-self.messages.len(),"drafts":drafts}),
+        )
+    }
+
+    fn agent_op(
         &mut self,
         who: &Identity,
         out: &mut Vec<Event>,
@@ -187,38 +198,6 @@ impl Conversation {
     ) -> ResultData {
         let id = req.params["id"].as_str().unwrap_or_default();
         match req.op.as_str() {
-            "capsule.export" | "capsule.import" | "context.read" | "context.set" => {
-                self.context(who, req, limit, out)
-            }
-            "trace" | "metrics" => self.trace.query(who, &req),
-            "maintenance.prune" => {
-                let before = req.params["before_ms"]
-                    .as_u64()
-                    .filter(|n| *n <= registry::now())
-                    .ok_or_else(|| invalid("invalid cutoff"))?;
-                let count = self.prune_jobs(who, before);
-                if count > 0 {
-                    out.push(change(
-                        &who.session_id,
-                        "task.pruned",
-                        json!({"count":count}),
-                    ));
-                }
-                let old = self.messages.len();
-                self.messages.retain(|_, r| {
-                    r.from != who.agent
-                        || r.created_ms > before
-                        || !r.delivered
-                        || matches!(r.kind.as_str(), "question" | "answer")
-                });
-                if let Some(count) = self.sender_counts.get_mut(&who.agent) {
-                    *count -= old - self.messages.len();
-                }
-                let drafts = self.prune_drafts(who, before);
-                Ok(
-                    json!({"grants":self.prune_access(who,before),"jobs":count,"messages":old-self.messages.len(),"drafts":drafts}),
-                )
-            }
             "agent.ping" => self.ping(who, out, req.params, limit),
             "agent.question" | "agent.answer" | "agent.progress" | "agent.blocked"
             | "agent.done" | "agent.signal" => self.send(
@@ -250,6 +229,27 @@ impl Conversation {
             "agent.register" | "agent.unregister" | "agent.find" | "agent.info" => {
                 self.presence(who, req, limit)
             }
+            _ => Err(Response::err(ErrorCode::NotFound, "unknown operation")),
+        }
+    }
+
+    pub(super) fn handle(
+        &mut self,
+        who: &Identity,
+        out: &mut Vec<Event>,
+        req: Request,
+        limit: usize,
+    ) -> ResultData {
+        if req.op.starts_with("agent.") {
+            return self.agent_op(who, out, req, limit);
+        }
+        let id = req.params["id"].as_str().unwrap_or_default();
+        match req.op.as_str() {
+            "capsule.export" | "capsule.import" | "context.read" | "context.set" => {
+                self.context(who, req, limit, out)
+            }
+            "trace" | "metrics" => self.trace.query(who, &req),
+            "maintenance.prune" => self.prune(who, out, &req.params),
             "lease.acquire" | "lease.renew" | "lease.release" | "lease.get" => {
                 self.lease(who, req, limit, out)
             }
@@ -270,5 +270,31 @@ impl Conversation {
             "task.list" => Ok(page(&req.params, self.tasks.keys().map(String::as_str))),
             _ => Err(Response::err(ErrorCode::NotFound, "unknown operation")),
         }
+    }
+}
+
+impl Message {
+    fn validate(&self, kind: &str) -> Result<(), Response> {
+        if (kind == "signal") != self.event.is_some()
+            || self.event.as_ref().is_some_and(|e| {
+                e.len() > 128
+                    || ["agent.", "task.", "lease."]
+                        .iter()
+                        .any(|prefix| e.starts_with(prefix))
+                    || !e.split('.').all(valid)
+            })
+        {
+            return Err(invalid("expected a dotted event name only for signals"));
+        }
+        if !valid(&self.id)
+            || !valid(&self.to)
+            || (kind != "ping" && self.text.trim().is_empty())
+            || (kind == "answer") != self.reply_to.is_some()
+        {
+            return Err(invalid(
+                "expected id, to, text and reply_to only for answers",
+            ));
+        }
+        Ok(())
     }
 }

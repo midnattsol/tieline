@@ -119,38 +119,11 @@ impl Conversation {
         if offer.status != "pending" {
             return Err(invalid("handoff closed"));
         }
-        // Access may have expired or been revoked since the offer was made.
-        // Leave the offer pending so the recipient can retry after renewal.
         if status == "accepted" {
-            for key in &p.refs {
-                self.check_ref(who, key, &offer.from)?;
-            }
+            self.accept_handoff(who, id, out)?;
         }
         let offer = self.offers.get_mut(id).unwrap();
         let p = &offer.proposal;
-        if status == "accepted" {
-            let (owner, task) = self.tasks.get_mut(&p.task).ok_or_else(missing)?;
-            if *owner != offer.from || task.revision != p.revision {
-                return Err(invalid("stale revision"));
-            }
-            task.revision += 1;
-            *owner = who.agent.clone();
-            if !self.notes.contains_key(&p.task) {
-                self.notes.insert(p.task.clone(), context::Notes::default());
-            }
-            let notes = self.notes.get_mut(&p.task).unwrap();
-            notes.objective.clone_from(&p.objective);
-            notes.pending.clone_from(&p.pending);
-            notes.completed.clone_from(&p.completed);
-            notes.decisions.clone_from(&p.decisions);
-            notes.refs.clone_from(&p.refs);
-            out.push(change(
-                &who.session_id,
-                "task.changed",
-                json!({"id":task.id}),
-            ));
-            registry::release_files(&mut self.leases, task, &offer.from, &who.session_id, out);
-        }
         offer.status = status.into();
         let target = if recipient { &offer.from } else { &p.to };
         notify(
@@ -161,5 +134,43 @@ impl Conversation {
             json!({"id":id,"task":p.task,"from":who.agent,"status":status}),
         );
         Ok(json!(offer))
+    }
+
+    fn accept_handoff(
+        &mut self,
+        who: &Identity,
+        id: &str,
+        out: &mut Vec<Event>,
+    ) -> Result<(), Response> {
+        let offer = &self.offers[id];
+        let p = &offer.proposal;
+        // Access may have expired or been revoked since the offer was made.
+        // Leave the offer pending so the recipient can retry after renewal.
+
+        for key in &p.refs {
+            self.check_ref(who, key, &offer.from)?;
+        }
+        let (owner, task) = self.tasks.get_mut(&p.task).ok_or_else(missing)?;
+        if *owner != offer.from || task.revision != p.revision {
+            return Err(invalid("stale revision"));
+        }
+        task.revision += 1;
+        *owner = who.agent.clone();
+        if !self.notes.contains_key(&p.task) {
+            self.notes.insert(p.task.clone(), context::Notes::default());
+        }
+        let notes = self.notes.get_mut(&p.task).unwrap();
+        notes.objective.clone_from(&p.objective);
+        notes.pending.clone_from(&p.pending);
+        notes.completed.clone_from(&p.completed);
+        notes.decisions.clone_from(&p.decisions);
+        notes.refs.clone_from(&p.refs);
+        out.push(change(
+            &who.session_id,
+            "task.changed",
+            json!({"id":task.id}),
+        ));
+        registry::release_files(&mut self.leases, task, &offer.from, &who.session_id, out);
+        Ok(())
     }
 }

@@ -94,13 +94,26 @@ fn read_description(response: Response) -> Result<Manifest> {
 }
 
 pub(super) fn run(cmd: &str, args: &[String], token: Option<&str>, output: Output) -> Result<()> {
-    let (target, explicit, mut rest) = match args {
+    let (target, explicit, rest) = match args {
         [flag, path, tail @ ..] if flag == "--socket" && !path.starts_with("--") => {
             (path, true, tail)
         }
         [name, tail @ ..] if !name.starts_with('-') => (name, false, tail),
         _ => return Err(help::invalid(cmd, "Provide a service name or socket path.").into()),
     };
+    let (topic, probe) = check_options(cmd, rest)?;
+    let path = if explicit {
+        PathBuf::from(target)
+    } else {
+        resolve(target)?
+    };
+    let report = describe(&path, token, cmd == "check", topic, probe)
+        .map_err(|err| format!("{cmd} failed for {target:?} ({err})."))?;
+    output.report(&report);
+    Ok(())
+}
+
+fn check_options<'a>(cmd: &str, mut rest: &'a [String]) -> Result<(Option<&'a str>, bool)> {
     let mut topic = None;
     let mut probe = false;
     while !rest.is_empty() {
@@ -127,15 +140,7 @@ pub(super) fn run(cmd: &str, args: &[String], token: Option<&str>, output: Outpu
             }
         };
     }
-    let path = if explicit {
-        PathBuf::from(target)
-    } else {
-        resolve(target)?
-    };
-    let report = describe(&path, token, cmd == "check", topic, probe)
-        .map_err(|err| format!("{cmd} failed for {target:?} ({err})."))?;
-    output.report(&report);
-    Ok(())
+    Ok((topic, probe))
 }
 
 fn describe(
@@ -226,36 +231,45 @@ fn subscription(client: &Client, topic: &str, token: Option<&str>, replay: bool)
     drop(session);
     let replay = replay || data.get("epoch").is_some();
     if replay {
-        let ack: tieline::ReplaySubscription = serde_json::from_value(data)?;
-        if ack.replayed != 0 || ack.epoch.is_empty() {
-            return Err("invalid live replay metadata".into());
-        }
-        let mut resumed = client.connect_session()?;
-        let next = resumed.subscribe_from(&[topic], ack.head, Some(&ack.epoch), token)?;
-        if next.epoch != ack.epoch
-            || next.head < ack.head
-            || next.replayed as u64 > next.head - ack.head
-        {
-            return Err("invalid resumed cursor".into());
-        }
-        let mut seq = ack.head;
-        let start = Instant::now();
-        for _ in 0..next.replayed {
-            let left = Duration::from_secs(3).saturating_sub(start.elapsed());
-            if left.is_zero() {
-                return Err("replay timeout".into());
-            }
-            let e = resumed
-                .read_event_timeout(left)?
-                .ok_or("incomplete replay")?;
-            let n = e.seq.ok_or("missing replay sequence")?;
-            if !tieline::topic_matches(topic, &e.event) || n <= seq || n > next.head {
-                return Err("invalid replay frame".into());
-            }
-            seq = n;
-        }
+        verify_replay(client, topic, token, serde_json::from_value(data)?)?;
     }
     Ok(replay)
+}
+
+fn verify_replay(
+    client: &Client,
+    topic: &str,
+    token: Option<&str>,
+    ack: tieline::ReplaySubscription,
+) -> Result<()> {
+    if ack.replayed != 0 || ack.epoch.is_empty() {
+        return Err("invalid live replay metadata".into());
+    }
+    let mut resumed = client.connect_session()?;
+    let next = resumed.subscribe_from(&[topic], ack.head, Some(&ack.epoch), token)?;
+    if next.epoch != ack.epoch
+        || next.head < ack.head
+        || next.replayed as u64 > next.head - ack.head
+    {
+        return Err("invalid resumed cursor".into());
+    }
+    let mut seq = ack.head;
+    let start = Instant::now();
+    for _ in 0..next.replayed {
+        let left = Duration::from_secs(3).saturating_sub(start.elapsed());
+        if left.is_zero() {
+            return Err("replay timeout".into());
+        }
+        let e = resumed
+            .read_event_timeout(left)?
+            .ok_or("incomplete replay")?;
+        let n = e.seq.ok_or("missing replay sequence")?;
+        if !tieline::topic_matches(topic, &e.event) || n <= seq || n > next.head {
+            return Err("invalid replay frame".into());
+        }
+        seq = n;
+    }
+    Ok(())
 }
 
 // Explicit isolated fixture probe. A separate connection may be closed by the peer.

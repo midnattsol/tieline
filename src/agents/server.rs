@@ -112,24 +112,28 @@ impl Runtime {
             } else {
                 runtime.run(&who, req)
             };
-            let result = match projection {
-                Some(fields) => {
-                    result.and_then(|data| crate::project_fields(data, &json!({"fields": fields})))
-                }
-                None => result,
-            };
-            match result {
-                Ok(data) if read => {
-                    let next = data["next"].as_u64().unwrap();
-                    let more = data["more"] == true;
-                    Response::ok_delta(data, next, more)
-                }
-                Ok(data) => Response::ok(data),
-                Err(err) => err,
-            }
+            projected_response(result, projection, read)
         })?;
         // Only committed notifications may advance this service's replay sequence.
         server.managed_bus = true;
         Ok(server)
+    }
+}
+
+fn projected_response(result: ResultData, projection: Option<Value>, read: bool) -> Response {
+    let result = match projection {
+        Some(fields) => {
+            result.and_then(|data| crate::project_fields(data, &json!({"fields": fields})))
+        }
+        None => result,
+    };
+    match result {
+        Ok(data) if read => {
+            let next = data["next"].as_u64().unwrap();
+            let more = data["more"] == true;
+            Response::ok_delta(data, next, more)
+        }
+        Ok(data) => Response::ok(data),
+        Err(err) => err,
     }
 }

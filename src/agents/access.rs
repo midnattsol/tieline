@@ -175,6 +175,29 @@ impl Conversation {
         Ok(grant.view(now))
     }
 
+    fn validate_grant(&self, spec: &Spec, owner: &str) -> Result<(), Response> {
+        if !valid(&spec.id)
+            || !valid(&spec.action)
+            || spec.reason.len() > 512
+            || !(1..=3_600_000).contains(&spec.ttl_ms)
+        {
+            return Err(invalid("invalid grant parameters"));
+        }
+        if spec.resource.starts_with("tieline://") {
+            if spec.action != "read"
+                || !self
+                    .resources
+                    .get(&spec.resource)
+                    .is_some_and(|r| r.sealed && r.owner == owner)
+            {
+                return Err(missing());
+            }
+        } else if !valid(&spec.resource) {
+            return Err(invalid("expected a local resource ID or sealed reference"));
+        }
+        Ok(())
+    }
+
     fn open_access(
         &mut self,
         who: &Identity,
@@ -196,25 +219,7 @@ impl Conversation {
             (who.agent.clone(), peer)
         };
         let spec: Spec = parse(p)?;
-        if !valid(&spec.id)
-            || !valid(&spec.action)
-            || spec.reason.len() > 512
-            || !(1..=3_600_000).contains(&spec.ttl_ms)
-        {
-            return Err(invalid("invalid grant parameters"));
-        }
-        if spec.resource.starts_with("tieline://") {
-            if spec.action != "read"
-                || !self
-                    .resources
-                    .get(&spec.resource)
-                    .is_some_and(|r| r.sealed && r.owner == owner)
-            {
-                return Err(missing());
-            }
-        } else if !valid(&spec.resource) {
-            return Err(invalid("expected a local resource ID or sealed reference"));
-        }
+        self.validate_grant(&spec, &owner)?;
         let now = registry::now();
         if let Some(old) = self.access.get(&spec.id) {
             if old.origin == op && old.owner == owner && old.subject == subject && old.spec == spec

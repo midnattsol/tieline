@@ -101,23 +101,26 @@ fn trace(socket: &str, session: &str) -> Result<()> {
     }
 }
 
-pub(super) fn run(args: &[String]) -> Result<()> {
-    let cmd = &args[0];
-    match args {
+pub(super) fn run(cmd: &str, args: &[String]) -> Result<()> {
+    match (cmd, args) {
         #[cfg(not(feature = "persistence"))]
-        [cmd, ..] if cmd == "serve" => Err(help::unavailable().into()),
+        ("serve", _) => Err(help::unavailable().into()),
         #[cfg(feature = "persistence")]
-        [cmd, _, _] if cmd == "serve" && io::stdin().is_terminal() => {
-            Err(help::invalid(cmd, "Pipe a credential array on stdin.").into())
+        ("serve", [socket, dir]) => {
+            if io::stdin().is_terminal() {
+                return Err(help::invalid(cmd, "Pipe a credential array on stdin.").into());
+            }
+            serve(socket.clone(), dir.clone())
         }
-        [cmd, action, _, _]
-            if cmd == "capsule" && action == "import" && io::stdin().is_terminal() =>
-        {
-            Err(help::invalid("capsule import", "Pipe a capsule on stdin.").into())
-        }
+        ("trace", [socket, session]) => trace(socket, session),
+        ("capsule", [action, rest @ ..]) => capsule(action, rest),
+        _ => Err(help::invalid(cmd, "Missing or unexpected arguments.").into()),
+    }
+}
 
-        [cmd, socket, session] if cmd == "trace" => trace(socket, session),
-        [cmd, action, socket, session, task] if cmd == "capsule" && action == "export" => {
+fn capsule(action: &str, args: &[String]) -> Result<()> {
+    match (action, args) {
+        ("export", [socket, session, task]) => {
             println!(
                 "{}",
                 run_op(
@@ -130,7 +133,10 @@ pub(super) fn run(args: &[String]) -> Result<()> {
             );
             Ok(())
         }
-        [cmd, action, socket, session] if cmd == "capsule" && action == "import" => {
+        ("import", [socket, session]) => {
+            if io::stdin().is_terminal() {
+                return Err(help::invalid("capsule import", "Pipe a capsule on stdin.").into());
+            }
             let capsule: Value = serde_json::from_reader(io::stdin().lock())?;
             println!(
                 "{}",
@@ -144,16 +150,10 @@ pub(super) fn run(args: &[String]) -> Result<()> {
             );
             Ok(())
         }
-        #[cfg(feature = "persistence")]
-        [cmd, socket, dir] if cmd == "serve" => serve(socket.clone(), dir.clone()),
         _ => {
-            let topic = match args {
-                [_, action, ..]
-                    if cmd == "capsule" && matches!(action.as_str(), "import" | "export") =>
-                {
-                    format!("capsule {action}")
-                }
-                _ => cmd.to_string(),
+            let topic = match action {
+                "import" | "export" => format!("capsule {action}"),
+                _ => "capsule".to_string(),
             };
             Err(help::invalid(&topic, "Missing or unexpected arguments.").into())
         }
