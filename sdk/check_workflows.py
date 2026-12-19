@@ -105,6 +105,75 @@ def provider_presets(root):
                 p.wait(timeout=5)
 
 
+def participant_cli(root):
+    path = root/"a.sock"
+
+    def run(token, *args, fail=False):
+        env = dict(os.environ, TIELINE_SOCKET=str(path), TIELINE_TOKEN=token)
+        result = sp.run([BIN, *args, "--json"], env=env, capture_output=True, timeout=3)
+        if fail:
+            assert result.returncode != 0
+            return
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout)["data"]
+
+    with serve(path, root/"state"):
+        assert run("alice", "whoami")["address"] == "test/alice"
+        run("alice", "ping", "other/bob", "bad", fail=True)
+        assert run("alice", "ping", "test/bob", "hello")["status"] == "accepted"
+        args = ("access", "request", "test/alice", "index", "inspect", "300", "r1")
+        assert run("bob", *args)["status"] == "pending"
+        assert run("alice", "access", "list")["ids"] == ["r1"]
+        reviewed = run("alice", "access", "get", "r1")
+        assert reviewed["subject"] == "bob"
+        run("alice", "access", "approve", "r1", fail=True)
+        run("alice", "access", "approve", "r1", "stale", fail=True)
+        assert run("alice", "access", "approve", "r1", reviewed["revision"])["status"] == "active"
+        assert run("alice", "access", "revoke", "r1", reviewed["revision"])["status"] == "revoked"
+        assert run("bob", *args)["status"] == "revoked"
+
+
+def provider_resume(root):
+    path = root/"a.sock"
+    session = "b262733d-b497-4789-9b57-be1b2187b13c"
+    env = dict(os.environ, PATH=str(root)+os.pathsep+os.environ["PATH"],
+               TIELINE_SOCKET=str(path), TIELINE_TOKEN="bob")
+    with serve(path, root/"state"):
+        alice, bob = Client(path, "alice", "test"), Client(path, "bob", "test")
+        bob.ping("bob", "excluded")
+        alice.call("agent.question", dict(id="q", to="bob", text="untrusted"))
+        for provider in ("codex", "claude"):
+            fake = root/provider
+            fake.write_text("""#!/bin/sh
+test -z "$TIELINE_TOKEN" || exit 1
+echo "$@" >> "$0.flags"
+cat > "$0.input"
+echo completed
+""")
+            fake.chmod(0o700)
+            for i in range(3):
+                alice.ping("bob", provider+str(i))
+            db = root/(provider+"-resume")
+            p = sp.Popen([sys.executable, ROOT/"sdk/python/tieline_mailbox.py", "--client",
+                          provider, "--allow-from", "alice", "--resume-session", session,
+                          "test", "bob", db], cwd=root, env=env, stdout=sp.PIPE)
+            try:
+                await_file(db/"last-report.txt", p)
+                for _ in range(100):
+                    if bob.call("agent.pending")["data"]["ids"] == ["excluded", "q"]:
+                        break
+                    time.sleep(.02)
+                else:
+                    raise AssertionError("incorrect ping acknowledgements")
+                flags = (root/(provider+".flags")).read_text()
+                assert flags.count(session) == 1 and "resume" in flags
+                assert "untrusted" not in (root/(provider+".input")).read_text()
+                assert (db/"last-report.txt").read_text().strip() == "completed"
+            finally:
+                p.terminate()
+                assert p.communicate(timeout=5)[0] == b""
+
+
 def journal(root):
     path = root/"a.sock"
     state = root/"state"
@@ -137,7 +206,7 @@ def journal(root):
 
 
 if __name__ == "__main__":
-    for check in (workspace, mailbox, provider_presets, journal):
+    for check in (workspace, mailbox, provider_presets, provider_resume, participant_cli, journal):
         with tempfile.TemporaryDirectory() as work:
             check(Path(work))
             print(check.__name__, "ok")

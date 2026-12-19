@@ -10,6 +10,32 @@ enum Condition {
     Free { free: String },
 }
 
+pub(super) fn context<'a>(
+    sender: &'a crate::EventSender,
+    phase: &str,
+    timeout: Option<u64>,
+) -> crate::WaitContext<'a> {
+    crate::WaitContext::new(
+        sender,
+        phase,
+        Duration::from_millis(timeout.unwrap_or(30000).min(600000)),
+    )
+    .with_heartbeat(Duration::ZERO)
+}
+
+impl State {
+    // Both wait variants must reject gaps before indexing the retained window.
+    pub(super) fn events_after(
+        &self,
+        cursor: u64,
+    ) -> Option<impl DoubleEndedIterator<Item = &Event>> {
+        let start = self.head - self.events.len() as u64;
+        (start..=self.head)
+            .contains(&cursor)
+            .then(|| self.events.range((cursor - start) as usize..))
+    }
+}
+
 impl Runtime {
     pub(super) fn wait(
         &self,
@@ -21,12 +47,7 @@ impl Runtime {
         if any.is_empty() || any.len() > 32 {
             return Err(invalid("expected 1..32 conditions"));
         }
-        let mut wait = crate::WaitContext::new(
-            sender,
-            "wait.any",
-            Duration::from_millis(req.timeout_ms.unwrap_or(30000).min(600000)),
-        )
-        .with_heartbeat(Duration::ZERO);
+        let mut wait = context(sender, "wait.any", req.timeout_ms);
         let mut state = self.state.lock().unwrap();
         let mut cursor = req.cursor.unwrap_or(state.head);
         if req.params.get("epoch").is_some_and(|e| e != &state.epoch) {
@@ -57,19 +78,11 @@ impl Runtime {
             // Match in sequence order so advancing the returned cursor cannot
             // skip an earlier frame matched by a lower-priority alternative.
             if !topics.is_empty() {
-                if self.history == 0
-                    || cursor > state.head
-                    || cursor < state.head - state.events.len() as u64
-                {
-                    return Err(invalid("event history unavailable"));
-                }
-                for frame in state
-                    .events
-                    .iter()
-                    .rev()
-                    .take((state.head - cursor) as usize)
-                    .rev()
-                {
+                let events = state
+                    .events_after(cursor)
+                    .filter(|_| self.history > 0)
+                    .ok_or_else(|| invalid("event history unavailable"))?;
+                for frame in events {
                     if let Some((index, _)) = topics.iter().find(|(_, topic)| *topic == frame.event)
                     {
                         return Ok(

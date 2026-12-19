@@ -3,6 +3,7 @@ mod coordination;
 mod help;
 mod inspect;
 mod output;
+mod participant;
 
 use output::Output;
 use serde_json::json;
@@ -53,6 +54,9 @@ fn run() -> Result<()> {
         }
     }
     match args.as_slice() {
+        [_, rest @ ..] if matches!(cmd.as_str(), "whoami" | "ping" | "access") => {
+            participant::run(cmd, rest, output)
+        }
         [_] if matches!(cmd.as_str(), "discover" | "doctor") => {
             inspect::discover(cmd == "doctor", output)
         }

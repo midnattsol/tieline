@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::io::{self, BufReader};
 use std::os::unix::net::UnixListener;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -13,47 +13,12 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 use tieline::{
-    Client, ErrorCode, Event, Hub, Manifest, OpEffect, OpSpec, Request, Response, Server,
-    ServerConfig, TransportError, prune_stale_sockets_in, read_bounded_line, write_frame,
+    Client, ErrorCode, Event, Hub, Manifest, OpEffect, Request, Response, Server, ServerConfig,
+    TransportError, prune_stale_sockets_in, read_bounded_line, write_frame,
 };
 
-static DIR_SEQ: AtomicUsize = AtomicUsize::new(1);
-
-struct TestDir {
-    path: PathBuf,
-}
-
-impl TestDir {
-    fn new(prefix: &str) -> Self {
-        let seq = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).expect("create test dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TestDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
-fn make_op(op: &str, effect: OpEffect, idempotent: bool) -> OpSpec {
-    OpSpec {
-        op: op.to_owned(),
-        usage: op.to_owned(),
-        summary: format!("{op} op"),
-        requires_write: !matches!(effect, OpEffect::ReadOnly),
-        effect,
-        idempotent,
-        params_schema: None,
-    }
-}
+mod support;
+use support::{TestDir, make_op};
 
 fn spawn_drop_once_server(
     sock: &Path,

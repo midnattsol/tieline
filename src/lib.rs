@@ -2,7 +2,7 @@
 //!
 //! A fast, zero-bloat, capability-scoped local NDJSON IPC protocol for tools and AI agent harnesses.
 //!
-//! - **Compact manifests** (~70 tokens vs multi-KB JSON Schemas) with optional `params_schema`
+//! - **Compact manifests** with optional `params_schema`
 //!   and `workspace` metadata.
 //! - **Delta cursors & byte budgets** (`cursor` + `max_bytes`) so agents never re-read stale output.
 //! - **Cooperative cancellation & push streaming** (`CancelToken`, `EventSender`, `Session`).
@@ -44,3 +44,18 @@ pub use transport::{
     resolve_socket_path, tieline_pipe_path, tieline_runtime_dir, write_bounded_frame, write_frame,
 };
 pub use wait::WaitContext;
+
+// Opaque generation for replay epochs and access decisions. Never a credential.
+fn new_generation() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    format!(
+        "{}-{}-{}",
+        std::process::id(),
+        time.as_nanos(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
+}

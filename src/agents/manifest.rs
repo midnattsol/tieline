@@ -26,6 +26,30 @@ pub(super) const OPS: &[(&str, &str, bool)] = &[
     ("task.retry", "id", true),
     ("task.inspect", "id", false),
     ("task.queue", "[status after]", false),
+    ("agent.identity", "", false),
+    (
+        "grant.request",
+        "id owner resource action ttl_ms [reason]",
+        true,
+    ),
+    (
+        "grant.create",
+        "id subject resource action ttl_ms [reason]",
+        true,
+    ),
+    (
+        "grant.policy",
+        "id subject resource action ttl_ms [reason]",
+        true,
+    ),
+    ("grant.approve", "id revision", true),
+    ("grant.deny", "id revision", true),
+    ("grant.revoke", "id revision", true),
+    ("grant.get", "id", false),
+    ("grant.list", "[after]", false),
+    ("grant.check", "subject resource action", false),
+    ("agent.ping", "id to", true),
+    ("agent.wake", "epoch [kinds from]", false),
     ("agent.snapshot", "[after]", false),
     ("agent.signal", "id to event text", true),
     ("wait", "any [epoch]", false),
@@ -68,12 +92,17 @@ pub(super) const OPS: &[(&str, &str, bool)] = &[
 ];
 
 pub(super) const PROJECTED: &[&str] = &["agent.get", "task.get", "agent.snapshot"];
-pub(super) fn build(mut capabilities: crate::Capabilities) -> Manifest {
+pub(super) fn build(mut capabilities: crate::Capabilities, history: bool) -> Manifest {
     let ops = OPS
         .iter()
+        .filter(|&&(name, _, _)| history || name != "agent.wake")
         .map(|&(name, args, write)| OpSpec {
             op: name.into(),
-            usage: format!("{name} session_id {args}"),
+            usage: if name == "agent.identity" {
+                "agent.identity [session_id]".into()
+            } else {
+                format!("{name} session_id {args}")
+            },
             summary: String::new(),
             requires_write: write,
             effect: if write {

@@ -145,6 +145,7 @@ pub(super) struct Watermark {
 
 impl Conversation {
     fn mark_saved(&mut self) {
+        self.access.take_changes();
         self.claims.take_changes();
         self.notes.take_changes();
         self.jobs.take_changes();
@@ -185,6 +186,7 @@ impl Conversation {
         }
         last.trace = counters;
         self.trace.rows.patches(&[id, "trace", "rows"], out);
+        self.access.patches(&[id, "access"], out);
         self.claims.patches(&[id, "claims"], out);
         self.notes.patches(&[id, "notes"], out);
         self.jobs.patches(&[id, "jobs"], out);

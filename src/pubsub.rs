@@ -156,18 +156,9 @@ impl EventBus {
 
     /// Configures both subscription and replay limits.
     pub fn with_limits(max_subscribers: usize, capacity: usize) -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
         let history = (capacity > 0).then(|| {
-            let time = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default();
             Mutex::new(History {
-                epoch: format!(
-                    "{}-{}-{}",
-                    std::process::id(),
-                    time.as_nanos(),
-                    NEXT.fetch_add(1, Ordering::Relaxed)
-                ),
+                epoch: crate::new_generation(),
                 capacity,
                 events: VecDeque::new(),
             })

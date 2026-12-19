@@ -133,7 +133,7 @@ impl Manifest {
         self
     }
 
-    /// Formats the manifest into a compact, token-efficient summary (~60–100 tokens total).
+    /// Formats the manifest as a header and one line per operation, omitting schemas.
     pub fn to_compact_text(&self) -> String {
         let mut out = match &self.workspace {
             Some(ws) => format!(
@@ -197,6 +197,24 @@ impl Request {
             token: None,
             timeout_ms: None,
         }
+    }
+
+    /// Notify a participant without a text payload. Reuse the ID on retry.
+    pub fn ping(session_id: &str, to: &str, id: &str) -> Self {
+        Self::new(
+            "agent.ping",
+            serde_json::json!({"session_id":session_id,"to":to,"id":id}),
+        )
+    }
+
+    /// Wait for a private inbox change after an agent.snapshot or agent.wake checkpoint.
+    /// The client timeout should exceed the server wait deadline.
+    pub fn wake(session_id: &str, epoch: &str, cursor: u64) -> Self {
+        Self::new(
+            "agent.wake",
+            serde_json::json!({"session_id":session_id,"epoch":epoch}),
+        )
+        .with_cursor(cursor)
     }
 
     /// Identifies one logical operation across retries on a supporting server.

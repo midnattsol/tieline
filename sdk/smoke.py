@@ -21,7 +21,7 @@ def serve(path, state):
         daemon.stdin.write(json.dumps(credentials).encode())
         daemon.stdin.close()
         assert daemon.stdout.readline() == b"ready\n"
-        yield
+        yield daemon
     finally:
         daemon.kill()
         daemon.wait()
@@ -44,25 +44,39 @@ def run():
                                            pending_tests=["unit"], revision=0))
             alice.call("resource.put", dict(id="log", readers=["bob"], text="test failed"))
             alice.call("agent.question", dict(id="q", to="bob", text="Ready?"))
+            assert alice.identity()["address"] == "test/alice"
+            rule = alice.call("grant.policy", dict(id="rule", subject="bob", resource="index",
+                                             action="inspect", ttl_ms=60000))
             snapshot = bob.call("agent.snapshot")["data"]
             alice.call("handoff", proposal)
+            assert alice.ping("bob", "build1")["status"] == "accepted"
+            before_reply = alice.call("agent.snapshot")["data"]
         with serve(path, state):
             assert alice.call("agent.question", dict(id="q", to="bob", text="Ready?"))["data"]["status"] == "accepted"
             assert alice.call("handoff", proposal)["data"]["status"] == "pending"
             subprocess.run(["node", ROOT / "sdk/smoke.mts", path, str(snapshot["cursor"]),
                             snapshot["epoch"]], check=True, timeout=10)
         with serve(path, state):
+            wake = alice.wake(before_reply, senders=["bob"], kinds=["ping"], timeout_ms=1000)
+            assert set(wake) == {"cursor", "epoch"}
+            assert alice.ping("bob", "build1")["status"] == "delivered"
             reply = subprocess.check_output([BIN, "call", path], env={**os.environ, "TIELINE_TOKEN":"bob"},
                     input=b'{"op":"task.get","params":{"session_id":"test","id":"parser"}}')
             assert json.loads(reply)["data"]["owner"] == "bob"
             events = alice.subscribe(["agent.test.alice.*"])
             try:
-                assert next(events)["replayed"] == 1
+                assert next(events)["replayed"] == 4
                 assert next(events)["data"]["status"] == "accepted"
             finally:
                 events.close()
+            assert alice.allows("bob", "index", "inspect")
+            alice.call("grant.revoke", {"id": "rule", "revision": rule["data"]["revision"]})
             assert bob.call("handoff.accept", {"id":"h"})["data"]["status"] == "accepted"
             assert alice.call("task.get", {"id":"parser"})["data"]["task"]["revision"] == 2
+
+        with serve(path, state):
+            assert not alice.allows("bob", "index", "inspect")
+            assert bob.request_access("alice", "index", "inspect", "access", 30000)["status"] == "revoked"
 
 
 if __name__ == "__main__":

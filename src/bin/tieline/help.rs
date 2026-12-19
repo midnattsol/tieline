@@ -63,6 +63,27 @@ const COMMANDS: &[Command] = &[
         example: "tieline check edda --topic 'pane.*'\ntieline check --socket ./fixture.sock --probe-limit",
     },
     Command {
+        name: "whoami",
+        syntax: "",
+        summary: "Show my authenticated session address",
+        notes: "Uses TIELINE_SOCKET and TIELINE_TOKEN for a single coordinator.",
+        example: "tieline whoami",
+    },
+    Command {
+        name: "ping",
+        syntax: "<participant> <message-id>",
+        summary: "Notify a participant without sending text",
+        notes: "Set TIELINE_SOCKET and TIELINE_TOKEN. Reuse the ID only for retries.",
+        example: "tieline ping project/reviewer build_42",
+    },
+    Command {
+        name: "access",
+        syntax: "list [after] | get <id> | approve|deny|revoke <id> <revision>\n       tieline access request|create|policy <participant> <resource> <action> <seconds> <id> [reason]",
+        summary: "Request, grant and revoke temporary access",
+        notes: "Uses TIELINE_SOCKET and TIELINE_TOKEN. Request names the owner. Create and policy name the recipient. Use 1 to 3600 seconds. A policy approves future matching requests. Use the revision from the record you reviewed with access get.",
+        example: "tieline access request builder index inspect 300 r1 review\ntieline access get r1\ntieline access approve r1 42-1723000000-1\ntieline access revoke r1 42-1723000000-1",
+    },
+    Command {
         name: "trace",
         syntax: "<socket> <session>",
         summary: "Read a coordination session's activity",
@@ -156,7 +177,7 @@ fn overview() {
             "discover" => "Services",
             "watch" => "Events",
             "doctor" => "Diagnostics",
-            "trace" => "Agent coordination",
+            "whoami" => "Agent coordination",
             _ => "",
         };
         if !section.is_empty() {

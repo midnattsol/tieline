@@ -1,5 +1,7 @@
 //! Optional local coordination server. See `docs/agents.md` for the wire contract.
 
+mod access;
+mod auth;
 mod context;
 mod conversation;
 mod handoff;
@@ -9,11 +11,15 @@ mod queue;
 mod records;
 mod registry;
 mod resources;
+mod server;
 #[cfg(feature = "persistence")]
 mod storage;
 mod trace;
 mod wait;
+mod wake;
 
+use auth::valid;
+pub use auth::{Authorizer, Identity};
 use manifest::OPS;
 #[cfg(feature = "persistence")]
 use records::Records;
@@ -29,39 +35,6 @@ use std::{
     collections::{BTreeMap, VecDeque},
     sync::{Arc, Condvar, Mutex},
 };
-
-/// Session and agent names are single topic components.
-#[derive(Clone, Debug)]
-pub struct Identity {
-    /// Logical conversation, independent of the transport connection.
-    pub session_id: String,
-    /// Authenticated participant within this conversation.
-    pub agent: String,
-}
-
-fn valid(name: &str) -> bool {
-    (1..=128).contains(&name.len())
-        && name
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
-}
-
-impl Identity {
-    /// Checks both names for safe use as individual topic components.
-    pub fn is_valid(&self) -> bool {
-        valid(&self.session_id) && valid(&self.agent)
-    }
-
-    /// Shared task and lease notifications for this session.
-    pub fn changes(&self) -> String {
-        format!("coordination.{}.*", self.session_id)
-    }
-
-    /// Private inbox for this identity.
-    pub fn inbox(&self) -> String {
-        format!("agent.{}.{}.*", self.session_id, self.agent)
-    }
-}
 
 #[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -120,6 +93,8 @@ struct Conversation {
     #[serde(skip)]
     sender_counts: BTreeMap<String, usize>,
     #[serde(default)]
+    access: Records<String, access::Access>,
+    #[serde(default)]
     claims: Records<String, (String, u64)>,
     #[serde(default)]
     notes: Records<String, context::Notes>,
@@ -169,6 +144,16 @@ fn page<'a>(params: &Value, ids: impl Iterator<Item = &'a str>) -> Value {
     json!({"ids":ids})
 }
 
+/// Bind an in-memory service that revalidates both wait and agent.wake replies.
+pub fn bind_authorized(
+    config: ServerConfig,
+    history: usize,
+    limit: usize,
+    auth: impl Authorizer,
+) -> Result<Server, TransportError> {
+    Runtime::new(history, limit).serve(config, auth, true)
+}
+
 /// Binds a dedicated coordination service with its own authenticated replay bus.
 ///
 /// Resolve each token and peer to a trusted identity. Never trust names from request
@@ -184,7 +169,7 @@ where
     F: Fn(Option<&str>, PeerCred) -> Option<Identity> + Send + Sync + 'static,
 {
     let runtime = Runtime::new(history, limit);
-    runtime.serve(config, resolve)
+    runtime.serve(config, resolve, false)
 }
 
 /// Opens or creates a private checkpoint directory and restores agent state,
@@ -201,6 +186,27 @@ pub fn bind_persistent<F>(
 where
     F: Fn(Option<&str>, PeerCred) -> Option<Identity> + Send + Sync + 'static,
 {
+    durable_runtime(history, limit, directory)?.serve(config, resolve, false)
+}
+
+/// Bind a durable service that revalidates both wait and agent.wake replies.
+#[cfg(feature = "persistence")]
+pub fn bind_persistent_authorized(
+    config: ServerConfig,
+    history: usize,
+    limit: usize,
+    directory: impl AsRef<std::path::Path>,
+    resolve: impl Authorizer,
+) -> Result<Server, TransportError> {
+    durable_runtime(history, limit, directory)?.serve(config, resolve, true)
+}
+
+#[cfg(feature = "persistence")]
+fn durable_runtime(
+    history: usize,
+    limit: usize,
+    directory: impl AsRef<std::path::Path>,
+) -> Result<Runtime, TransportError> {
     if history == 0 {
         return Err(std::io::Error::other("persistent service needs history").into());
     }
@@ -226,7 +232,7 @@ where
     }
     store.save(state)?;
     runtime.store = Some(store);
-    runtime.serve(config, resolve)
+    Ok(runtime)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -279,105 +285,6 @@ impl Runtime {
         }
     }
 
-    fn serve<F>(self, config: ServerConfig, resolve: F) -> Result<Server, TransportError>
-    where
-        F: Fn(Option<&str>, PeerCred) -> Option<Identity> + Send + Sync + 'static,
-    {
-        let resolve = Arc::new(resolve);
-        let auth = resolve.clone();
-        self.bus.set_subscribe_auth(move |req, peer| {
-            let who = auth(req.token.as_deref(), peer)
-                .filter(Identity::is_valid)
-                .ok_or("invalid identity")?;
-            if req.params["topics"] != json!([who.inbox()])
-                && req.params["topics"] != json!([who.inbox(), who.changes()])
-            {
-                return Err("expected own inbox and optional session changes".into());
-            }
-            Ok(())
-        });
-        let max_line = config.max_line_bytes.max(1024);
-        let runtime = Arc::new(self);
-        runtime.start_timer()?;
-        let config = config.with_event_bus(runtime.bus.clone());
-        let description = json!({"manifest":manifest::build(config.capabilities())});
-        let mut server = Server::bind_streaming(config, move |mut req, peer, sender| {
-            if req.op == "hello" {
-                let mut supported = vec![
-                    "replay", "queue", "capsule", "context", "trace", "leases", "handoff", "wait",
-                ];
-                if runtime.history == 0 {
-                    supported.retain(|name| *name != "replay");
-                }
-                #[cfg(feature = "persistence")]
-                if runtime.store.is_some() {
-                    supported.push("persistence");
-                }
-                if !req.params["versions"]
-                    .as_array()
-                    .is_some_and(|a| a.iter().any(|v| v == "tieline/1"))
-                    || req.params.get("require").is_some_and(|v| {
-                        !v.as_array().is_some_and(|a| {
-                            a.iter()
-                                .all(|v| v.as_str().is_some_and(|s| supported.contains(&s)))
-                        })
-                    })
-                {
-                    return invalid("no compatible protocol or capability");
-                }
-                return Response::ok(
-                    json!({"protocol":"tieline/1","capabilities":supported,"max_line_bytes":max_line,"history":runtime.history}),
-                );
-            }
-            if req.op == "describe" {
-                return Response::ok(description.clone());
-            }
-            let Some(who) = resolve(req.token.as_deref(), peer).filter(Identity::is_valid) else {
-                return denied();
-            };
-            if req
-                .params
-                .as_object_mut()
-                .and_then(|p| p.remove("session_id"))
-                != Some(json!(who.session_id))
-            {
-                return denied();
-            }
-            if req.params.to_string().len() + 1024 > max_line {
-                return invalid("payload too large for coordination frames");
-            }
-            let read = req.op == "resource.read";
-            let projection = if manifest::PROJECTED.contains(&req.op.as_str()) {
-                req.params.as_object_mut().and_then(|p| p.remove("fields"))
-            } else {
-                None
-            };
-            let result = if req.op == "wait" {
-                runtime.wait(&who, req, sender)
-            } else {
-                runtime.run(&who, req)
-            };
-            let result = match projection {
-                Some(fields) => {
-                    result.and_then(|data| crate::project_fields(data, &json!({"fields": fields})))
-                }
-                None => result,
-            };
-            match result {
-                Ok(data) if read => {
-                    let next = data["next"].as_u64().unwrap();
-                    let more = data["more"] == true;
-                    Response::ok_delta(data, next, more)
-                }
-                Ok(data) => Response::ok(data),
-                Err(err) => err,
-            }
-        })?;
-        // Only committed notifications may advance this service's replay sequence.
-        server.managed_bus = true;
-        Ok(server)
-    }
-
     fn run(&self, who: &Identity, mut req: Request) -> ResultData {
         let write = OPS
             .iter()
@@ -403,7 +310,10 @@ impl Runtime {
         }
         let lease = req.op.starts_with("lease.") || req.op.starts_with("task.");
         let span = trace::Span::begin(&mut req)?;
-        let result = session.handle(who, &mut out, req, self.limit);
+        let result = match req.op.as_str() {
+            op if op.starts_with("grant.") => session.access(who, req, &mut out, self.limit),
+            _ => session.handle(who, &mut out, req, self.limit),
+        };
         if write {
             session.trace.record(who, span, &result);
 

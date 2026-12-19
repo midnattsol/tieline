@@ -3,7 +3,7 @@
 | Field | Value |
 | :--- | :--- |
 | **Protocol Identifier** | `tieline/1` |
-| **Document Status** | Draft Standard (Reference Implementation: `tieline` v0.3.2) |
+| **Document Status** | Draft Standard (Reference Implementation: `tieline` v0.4.0) |
 | **Encoding** | UTF-8 Newline-Delimited JSON (NDJSON) |
 | **Transports** | Unix Domain Sockets (`AF_UNIX`, `SOCK_STREAM`), Windows Named Pipes |
 | **Repository** | `https://github.com/midnattsol/tieline` |
@@ -37,7 +37,7 @@
 
 It is explicitly optimized for the constraints of LLM-driven harnesses:
 
-1. **Low prompt-token overhead**: Compact self-describing manifests (~60–100 tokens per service) instead of multi-kilobyte JSON Schemas injected on every turn.
+1. **Compact discovery** lets hosts summarize operations and omit schemas from model context. Prompt size varies by service and tokenizer.
 2. **Incremental output reads**: First-class `cursor` deltas and UTF-8-safe `max_bytes` tail budgets to avoid re-reading stale output.
 3. **Zero-polling asynchronous signaling**: In-flight push `Event` frames (`heartbeat`, `progress`), topic-filtered pub-sub (`subscribe` / `unsubscribe`), and out-of-band cooperative `cancel`.
 4. **Defense-in-depth local security**: Same-user OS transport hardening (`0700`/`0600` sockets, `SO_PEERCRED` / `getpeereid`, `PIPE_REJECT_REMOTE_CLIENTS`) combined with optional per-resource capability grants (TTL, constant-time bearer tokens, kernel PID binding).

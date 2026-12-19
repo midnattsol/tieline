@@ -10,16 +10,24 @@ A fast, zero-bloat, capability-scoped local NDJSON IPC protocol for tools and AI
 See the [protocol specification](docs/tieline-1.md), [coordination operations](docs/operations.md)
 and [roadmap in Spanish](ROADMAP.md).
 
-## Why `tieline/1` instead of MCP for local tools?
+## What reaches the model
 
-| Dimension | MCP | `tieline/1` |
-| :--- | :--- | :--- |
-| **Context cost** | Multi-KB JSON Schema per tool loaded every turn | Compact `describe` manifest (~70 tokens total) |
-| **Output reads** | Often re-sends full history on every poll | Incremental `cursor` deltas + UTF-8 `max_bytes` tail budget |
-| **Waiting** | Agent polling loops burn LLM turns | `wait` / persistent push `Event` frames + in-flight `cancel` (0 tokens while waiting) |
-| **Security** | Binary connection trust | `0700`/`0600` sockets + kernel `SO_PEERCRED` / `getpeereid` + per-resource `ReadOnly`/`ReadWrite` `GrantTable` with TTL, constant-time tokens & PID binding |
-| **Transport** | Heavy JSON-RPC 2.0 handshake / per-client stdio spawns | Single NDJSON line over Unix sockets (Linux/macOS) or Named Pipes (Windows), < 1 ms |
-| **Dependencies** | Large SDKs | `serde` + `serde_json` (+ `libc` on Unix) |
+Local tools exchange NDJSON over Unix sockets or Windows named pipes.
+Token usage depends on the text the host passes to the model. Switching
+transports alone does not guarantee savings compared with MCP.
+
+- Use `Manifest::to_compact_text` for one line per operation without its JSON
+  schema. The size varies with the number of operations and their descriptions.
+- Request only new output using a cursor. Limit UTF-8 bytes with `max_bytes`
+  and select fields when the service supports projection.
+- Handle waits and subscriptions in the host. A host can wait without making
+  model calls, then forward only the relevant result.
+- The optional MCP bridge exposes two tools for reads and writes. The same
+  incremental reads and output limits are available through that bridge.
+
+See [local measurements](docs/operations.md#reproduce-the-checks) for the
+latency of one workload. Measure token costs with the target model and the
+actual prompts, tool definitions and results used by the host.
 
 ## Installation
 
@@ -185,7 +193,7 @@ use tieline::{Hub, Request};
 let mut hub = Hub::new();
 hub.refresh();
 
-// Inject into the agent's system prompt (~70 tokens per tool)
+// Include the compact list of operations in the agent's system prompt.
 let instructions = hub.compact_instructions();
 
 // Route calls with pooled persistent sessions & custom authorization hook
@@ -202,6 +210,14 @@ Use `Session::subscribe_from` or `Hub::subscribe_from` to resume from a saved
 sequence and epoch. See [ordered replay](docs/tieline-1.md#1011-ordered-replay)
 and the [listener example](examples/listen.rs).
 
+With TIELINE_SOCKET and TIELINE_TOKEN set for a single coordinator, run
+`tieline whoami`, `tieline ping reviewer build_42` or `tieline access list`.
+See [temporary access](docs/access.md) for grant requests and automatic policies.
+
+For [silent tool notifications](docs/wake.md), publish a state change on a
+standalone service or use `agent.ping` and `agent.wake` for a private inbox.
+A wake returns only an epoch and cursor. The host decides when to run work.
+
 Use `agents` for authenticated inboxes, task handoff, compound waits, expiring
 leases, capability discovery and chunked context reads. Enable `persistence`
 to keep the coordination state and replay window across restarts.
@@ -212,7 +228,7 @@ python3 -B sdk/smoke.py
 ```
 
 The smoke test uses Python, Node.js 24 and the Rust CLI to transfer a task
-across two forced service restarts. See the [coordination guide](docs/agents.md),
+across forced service restarts. See the [coordination guide](docs/agents.md),
 [design notes](docs/coordination-design.md) and [client examples](sdk/README.md).
 
 ### Optional MCP Bridge (`feature = "mcp-bridge"`)

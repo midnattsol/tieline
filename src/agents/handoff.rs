@@ -95,6 +95,10 @@ impl Conversation {
             self.offers.insert(offer.proposal.id.clone(), offer);
             return Ok(result);
         }
+        self.decide_handoff(who, req, out)
+    }
+
+    fn decide_handoff(&mut self, who: &Identity, req: Request, out: &mut Vec<Event>) -> ResultData {
         let id = req.params["id"].as_str().ok_or_else(missing)?;
         let offer = self.offers.get(id).ok_or_else(missing)?;
         let p = &offer.proposal;
@@ -114,6 +118,13 @@ impl Conversation {
         }
         if offer.status != "pending" {
             return Err(invalid("handoff closed"));
+        }
+        // Access may have expired or been revoked since the offer was made.
+        // Leave the offer pending so the recipient can retry after renewal.
+        if status == "accepted" {
+            for key in &p.refs {
+                self.check_ref(who, key, &offer.from)?;
+            }
         }
         let offer = self.offers.get_mut(id).unwrap();
         let p = &offer.proposal;

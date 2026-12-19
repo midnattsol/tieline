@@ -4,9 +4,9 @@
 #![cfg(all(unix, feature = "mcp-bridge"))]
 
 use std::io::{self, BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -15,44 +15,10 @@ use serde_json::{Value, json};
 use tieline::mcp_bridge::{self, McpBridgeConfig};
 use tieline::{ErrorCode, Event, Hub, Manifest, OpEffect, OpSpec, Response, Server, ServerConfig};
 
-static DIR_SEQ: AtomicUsize = AtomicUsize::new(1);
+mod support;
+use support::{TestDir, make_op};
+
 const CHILD_ENV: &str = "TIELINE_HARDENING_MCP_STDIO_DIR";
-
-struct TestDir {
-    path: PathBuf,
-}
-
-impl TestDir {
-    fn new(prefix: &str) -> Self {
-        let seq = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).expect("create test dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TestDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
-fn make_op(op: &str, effect: OpEffect, idempotent: bool) -> OpSpec {
-    OpSpec {
-        op: op.to_owned(),
-        usage: op.to_owned(),
-        summary: format!("{op} op"),
-        requires_write: !matches!(effect, OpEffect::ReadOnly),
-        effect,
-        idempotent,
-        params_schema: None,
-    }
-}
 
 fn setup_split_bridge_harness() -> (TestDir, Server, Hub, Arc<Mutex<Vec<String>>>) {
     let dir = TestDir::new("tieline-split");

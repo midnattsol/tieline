@@ -310,7 +310,7 @@ impl Hub {
         Ok((session, self.socket_token(&path)))
     }
 
-    /// Generates combined compact LLM instructions for all discovered services (~70 tokens each).
+    /// Generates combined compact LLM instructions for all discovered services.
     pub fn compact_instructions(&self) -> String {
         let services = self.services.read().unwrap_or_else(PoisonError::into_inner);
         if services.is_empty() {

@@ -2,7 +2,7 @@
 
 Start with the [local daemon](agents.md#start-the-cli). The commands here
 assume `target/debug` is on PATH, `TIELINE_SOCKET` names its socket and
-`TIELINE_TOKEN` holds one participant's credential. Each application operation
+`TIELINE_TOKEN` holds one participant's credential. Except for identity lookup, each application operation
 requires `params.session_id`. Examples omit the token because `tieline call`
 adds it from the environment. The two local tools install with
 `python3 -m pip install ./sdk/python` on Unix.
@@ -120,7 +120,9 @@ delivery, verify its current status and pass the saved frame to the trusted
 adapter. Consumers should deduplicate by message ID and kind because a crash
 between execution and acknowledgement can cause a repeat.
 
-Optional command presets start a separate read-only review turn. They require
+For an existing session, see [explicit session resume](wake.md#resume-an-existing-provider-session).
+
+Optional command presets without `--resume-session` start a separate read-only review turn. They require
 an explicit sender allowlist. Invoking a preset can send notification content
 to the configured provider and incur charges. It does not resume a particular
 interactive pane. Run only in a trusted working directory with credentials you

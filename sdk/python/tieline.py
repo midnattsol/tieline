@@ -54,6 +54,33 @@ class Client:
         with self._open(op, params, **options) as (response, _, __):
             return response
 
+    def identity(self):
+        """Return the authenticated session address."""
+        return self.call("agent.identity")["data"]
+
+    def request_access(self, owner, resource, action, request_id, ttl_ms, reason=""):
+        """Request one operation. Only an active response grants access."""
+        return self.call("grant.request", dict(owner=owner, resource=resource, action=action,
+                         id=request_id, ttl_ms=ttl_ms, reason=reason))["data"]
+
+    def allows(self, subject, resource, action):
+        """Host check for a subject previously authenticated by the application."""
+        return self.call("grant.check", dict(subject=subject, resource=resource,
+                         action=action))["data"]["allowed"] is True
+
+    def ping(self, to, message_id):
+        """Notify a peer without text. Reuse message_id on retry."""
+        return self.call("agent.ping", {"to": to, "id": message_id})["data"]
+
+    def wake(self, point, *, senders=None, kinds=None, timeout_ms=30000):
+        """Wait for a private change since a snapshot or previous wake."""
+        params = {"epoch": point["epoch"]}
+        if senders is not None:
+            params["from"] = list(senders)
+        if kinds is not None:
+            params["kinds"] = list(kinds)
+        return self.call("agent.wake", params, cursor=point["cursor"], timeout_ms=timeout_ms)["data"]
+
     def subscribe(self, topics, cursor=0, epoch=None):
         """Yield the replay acknowledgement first, followed by events."""
         params = {"topics": list(topics)}

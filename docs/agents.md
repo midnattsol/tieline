@@ -36,12 +36,23 @@ with the `persistence` feature. Keep the resolver's set of sessions bounded and 
 credential per participant. Close existing subscriptions when retiring an
 identity. Authorization runs when subscribing, before event delivery and on each application request. Call `server.revoke_unauthorized()` after changing the resolver to disconnect revoked subscriptions immediately.
 
+## Temporary access
+
+See [local identities and temporary access](access.md) for owner decisions,
+automatic policies and handling single-use tickets.
+
+## Silent notifications
+
+See [silent notifications](wake.md) for private pings, filtered waits and
+recovery. A ping is stored as a message of kind `ping` with empty text.
+Use `agent.ping` with only `session_id`, `id` and `to` for application data.
+
 ## Ask, acknowledge and answer
 
 The following frames use illustrative token placeholders. Names and IDs contain
 1–128 ASCII letters, digits, underscores or hyphens. The service derives
 `from` and the task owner from the resolver. Every application operation except
-`describe` requires the matching `params.session_id`. Request IDs are independent
+`describe` and `agent.identity` requires the matching `params.session_id`. Request IDs are independent
 of message IDs.
 
 ```json
@@ -200,7 +211,7 @@ Resources are UTF-8 strings. The first `resource.put` sets the summary and
 reader list. Set `more:true` for a partial upload. Send the next chunk under
 the same ID with top-level `cursor` equal to the returned byte count. The last
 chunk seals the resource. Only its author can see an unsealed upload.
-A handoff can include only sealed references readable by both participants.
+Both participants must be able to read each sealed reference when the handoff is offered and again when it is accepted. A failed access check leaves the offer pending.
 `resource.info` returns metadata. `resource.read` returns a forward slice,
 the next byte cursor and `data.more`. Use a budget large enough for the next
 Unicode character. The default is 4096 bytes and the maximum is 32768 bytes.

@@ -5,6 +5,7 @@ import type { Socket } from "node:net";
 
 export type Params = Record<string, unknown>;
 export type Options = { cursor?: number; timeout_ms?: number; max_bytes?: number; signal?: AbortSignal };
+export type Checkpoint = { epoch: string; cursor: number };
 export type Frame = { event: string; seq: number; data: Params; cursor?: number };
 export type Subscription = { epoch: string; head: number; replayed: number; subscription_id: number };
 export type Response<T> = { ok: true; data: T; cursor?: number; truncated?: boolean };
@@ -69,6 +70,32 @@ export class Client {
     for await (const frame of this.request(op, params, options))
       if (frame.ok === true) return frame;
     throw new Error("missing response");
+  }
+
+  async identity() {
+    return (await this.call<{ session_id: string; agent: string; address: string }>("agent.identity")).data;
+  }
+
+  async requestAccess(owner: string, resource: string, action: string, id: string, ttl_ms: number, reason = "") {
+    return (await this.call("grant.request", { owner, resource, action, id, ttl_ms, reason })).data;
+  }
+
+  async allows(subject: string, resource: string, action: string) {
+    return (await this.call("grant.check", { subject, resource, action })).data.allowed === true;
+  }
+
+  async ping(to: string, id: string) {
+    return (await this.call("agent.ping", { to, id })).data;
+  }
+
+  async wake(point: Checkpoint, options: Pick<Options, "timeout_ms" | "signal"> &
+    { senders?: string[]; kinds?: string[] } = {}): Promise<Checkpoint> {
+    const { senders, kinds, ...wait } = options;
+    const { data } = await this.call<Checkpoint>("agent.wake",
+      { epoch: point.epoch, from: senders, kinds }, { ...wait, cursor: point.cursor });
+    if (!Number.isSafeInteger(data.cursor) || data.epoch !== point.epoch)
+      throw new Error("invalid wake checkpoint");
+    return data;
   }
 
   async *subscribe(topics: string[], cursor = 0, epoch?: string, signal?: AbortSignal):

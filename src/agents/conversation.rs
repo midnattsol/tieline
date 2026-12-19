@@ -1,6 +1,55 @@
 //! Message and task dispatch for one authorized session.
 use super::*;
 impl Conversation {
+    fn ack(&mut self, who: &Identity, id: &str, out: &mut Vec<Event>) -> ResultData {
+        let record = self.messages.get(id).ok_or_else(missing)?;
+        if record.message.to != who.agent {
+            return Err(denied());
+        }
+        if record.delivered {
+            return Ok(record.receipt());
+        }
+        let record = self.messages.get_mut(id).unwrap();
+        record.delivered = true;
+        notify(
+            out,
+            who,
+            &record.from,
+            "ack",
+            json!({"id":id,"from":who.agent,"status":"delivered"}),
+        );
+        Ok(record.receipt())
+    }
+
+    fn ping(
+        &mut self,
+        who: &Identity,
+        out: &mut Vec<Event>,
+        params: Value,
+        limit: usize,
+    ) -> ResultData {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Ping {
+            id: String,
+            to: String,
+        }
+        let Ping { id, to } = parse(params)?;
+        self.send(
+            who,
+            out,
+            "ping",
+            Message {
+                id,
+                to,
+                text: String::new(),
+                reply_to: None,
+                event: None,
+            },
+            limit,
+        )
+    }
+
     fn send(
         &mut self,
         who: &Identity,
@@ -22,7 +71,7 @@ impl Conversation {
         }
         if !valid(&msg.id)
             || !valid(&msg.to)
-            || msg.text.trim().is_empty()
+            || (kind != "ping" && msg.text.trim().is_empty())
             || (kind == "answer") != msg.reply_to.is_some()
         {
             return Err(invalid(
@@ -166,8 +215,11 @@ impl Conversation {
                     *count -= old - self.messages.len();
                 }
                 let drafts = self.prune_drafts(who, before);
-                Ok(json!({"jobs":count,"messages":old-self.messages.len(),"drafts":drafts}))
+                Ok(
+                    json!({"grants":self.prune_access(who,before),"jobs":count,"messages":old-self.messages.len(),"drafts":drafts}),
+                )
             }
+            "agent.ping" => self.ping(who, out, req.params, limit),
             "agent.question" | "agent.answer" | "agent.progress" | "agent.blocked"
             | "agent.done" | "agent.signal" => self.send(
                 who,
@@ -176,25 +228,7 @@ impl Conversation {
                 parse(req.params)?,
                 limit,
             ),
-            "agent.ack" => {
-                let record = self.messages.get(id).ok_or_else(missing)?;
-                if record.message.to != who.agent {
-                    return Err(denied());
-                }
-                if record.delivered {
-                    return Ok(record.receipt());
-                }
-                let record = self.messages.get_mut(id).unwrap();
-                record.delivered = true;
-                notify(
-                    out,
-                    who,
-                    &record.from,
-                    "ack",
-                    json!({"id":id,"from":who.agent,"status":"delivered"}),
-                );
-                Ok(record.receipt())
-            }
+            "agent.ack" => self.ack(who, id, out),
             "agent.get" => {
                 let r = self
                     .messages

@@ -538,3 +538,9 @@ fn claims_are_idempotent_concurrent_and_prunable() {
         );
     });
 }
+
+#[path = "coordination/wake.rs"]
+mod wake;
+
+#[path = "coordination/access.rs"]
+mod access;

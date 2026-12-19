@@ -3,7 +3,7 @@ use super::*;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Resource {
-    owner: String,
+    pub(super) owner: String,
     summary: String,
     readers: Vec<String>,
     pub(super) text: String,
@@ -32,9 +32,13 @@ impl Conversation {
         old - self.resources.len()
     }
 
+    fn can_read(&self, key: &str, r: &Resource, agent: &str) -> bool {
+        r.readable(agent) || (r.sealed && self.permits(&r.owner, agent, key, "read"))
+    }
+
     pub(super) fn check_ref(&self, who: &Identity, key: &str, to: &str) -> Result<(), Response> {
         let r = self.resources.get(key).ok_or_else(missing)?;
-        if r.sealed && r.readable(&who.agent) && r.readable(to) {
+        if r.sealed && self.can_read(key, r, &who.agent) && self.can_read(key, r, to) {
             Ok(())
         } else {
             Err(denied())
@@ -117,7 +121,7 @@ impl Conversation {
         let r = self
             .resources
             .get(key)
-            .filter(|r| r.readable(&who.agent))
+            .filter(|r| self.can_read(key, r, &who.agent))
             .ok_or_else(missing)?;
         let mut data = r.info(key);
         if req.op == "resource.read" {

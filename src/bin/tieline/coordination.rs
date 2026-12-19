@@ -46,12 +46,12 @@ fn serve(socket: String, dir: String) -> Result<()> {
     if identities.is_empty() {
         return Err("no identities configured".into());
     }
-    let _server = agents::bind_persistent(
+    let _server = agents::bind_persistent_authorized(
         ServerConfig::new(socket),
         512,
         4096,
         dir,
-        move |token, _| {
+        move |token: Option<&str>, _| {
             identities
                 .iter()
                 .find(|(grant, _)| grant.matches_token(token))
