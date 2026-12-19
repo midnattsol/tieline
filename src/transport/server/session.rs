@@ -1,20 +1,16 @@
 //! Session dispatch for sockets and named pipes.
 use super::*;
 
-fn handle_cancel_request(req: &Request, peer: PeerCred, in_flight: &InFlightMap) -> Response {
+fn handle_cancel_request(
+    req: &Request,
+    peer: PeerCred,
+    in_flight: &cancellation::Registry,
+) -> Response {
     let target = req
         .params
         .get("target_id")
         .and_then(serde_json::Value::as_u64);
-    let cancelled = target
-        .and_then(|tid| in_flight.lock().ok()?.get(&(peer.pid, tid)).cloned())
-        .map(|tokens| {
-            for tok in &tokens {
-                tok.cancel();
-            }
-            !tokens.is_empty()
-        })
-        .unwrap_or(false);
+    let cancelled = target.is_some_and(|id| in_flight.cancel(peer.pid, id));
     Response::ok(serde_json::json!({
         "cancelled": cancelled,
         "target_id": target,
@@ -27,13 +23,14 @@ fn subscribe(
     peer: PeerCred,
     events: &EventSender,
     bus: &EventBus,
+    scratch: &mut Vec<u8>,
 ) -> Result<(), TransportError> {
     if let Err(reason) = bus.authorize_subscribe(req, peer) {
         return events.send_response(&Response::err(ErrorCode::Denied, reason).with_id(req.id));
     }
     let topics = match req.params.get("topics") {
         None => Vec::new(),
-        Some(value) => match serde_json::from_value::<Vec<String>>(value.clone()) {
+        Some(value) => match <Vec<String> as serde::Deserialize>::deserialize(value) {
             Ok(t) => t,
             Err(_) => {
                 return events.send_response(
@@ -52,10 +49,11 @@ fn subscribe(
         .register(events, topics, req, peer)
         .unwrap_or_else(|err| (err, vec![]));
     let result = (|| {
-        write_bounded_frame(
+        framing::write_using(
             &mut *writer,
             &response.with_id(req.id),
             events.max_line_bytes,
+            scratch,
         )?;
         // Bound the time a live publisher can spend waiting for a slow replay.
         let started = std::time::Instant::now();
@@ -72,15 +70,13 @@ fn subscribe(
                 return Err(io::Error::from(io::ErrorKind::TimedOut).into());
             }
             #[cfg(unix)]
-            if let Some((_, stream)) = &events.peer_stream {
-                stream.set_write_timeout(Some(remaining))?;
-            }
-            write_bounded_frame(&mut *writer, &*event, events.max_line_bytes)?;
+            events.peer_stream.set_write_timeout(Some(remaining))?;
+            framing::write_using(&mut *writer, &*event, events.max_line_bytes, scratch)?;
         }
         #[cfg(unix)]
-        if let Some((timeout, stream)) = &events.peer_stream {
-            stream.set_write_timeout(Some(*timeout))?;
-        }
+        events
+            .peer_stream
+            .set_write_timeout(Some(events.io_timeout))?;
         Ok(())
     })();
     // Invalidate the sender before releasing the writer to queued live events.
@@ -112,7 +108,7 @@ pub(in crate::transport) struct Connections<F> {
     pub(in crate::transport) shutdown: Arc<AtomicBool>,
     active: Arc<AtomicUsize>,
     max_clients: usize,
-    in_flight: InFlightMap,
+    in_flight: cancellation::Registry,
     bus: Option<EventBus>,
     max_line: usize,
     #[cfg(unix)]
@@ -136,7 +132,7 @@ where
             shutdown: Arc::default(),
             active: Arc::default(),
             max_clients: config.max_concurrent_clients.max(1),
-            in_flight: Mutex::default(),
+            in_flight: cancellation::Registry::default(),
             bus: config.event_bus.clone(),
             max_line: config.max_line_bytes.max(1024),
             #[cfg(unix)]
@@ -170,10 +166,12 @@ where
 
     fn serve(&self, stream: Stream, peer: PeerCred) -> io::Result<()> {
         #[cfg(unix)]
-        let events = {
+        let (stream, events) = {
             let _ = stream.set_read_timeout(Some(self.timeout));
             let _ = stream.set_write_timeout(Some(self.timeout));
-            EventSender::new_unix(stream.try_clone()?, self.timeout, self.max_line)?
+            let stream = crate::transport::unix::SharedStream(stream.into());
+            let events = EventSender::new_unix(stream.clone(), self.timeout, self.max_line);
+            (stream, events)
         };
         #[cfg(windows)]
         let events = EventSender::new(stream.try_clone()?, self.max_line);
@@ -181,12 +179,16 @@ where
         Ok(())
     }
 
-    fn run(&self, reader: &mut BufReader<Stream>, events: &EventSender, peer: PeerCred) {
+    fn run(&self, reader: &mut impl io::BufRead, events: &EventSender, peer: PeerCred) {
         let event_bus = self.bus.as_ref();
         let in_flight = &self.in_flight;
+        // Register once on the first cancellable request. A connection used
+        // only for sending cancel frames never enters the search set.
+        let mut registration = None;
         let _cleanup = SessionCleanupGuard { events, event_bus };
+        let mut scratch = Vec::new();
         loop {
-            match read_bounded_line(reader, self.max_line) {
+            match framing::read_line(reader, self.max_line, &mut scratch) {
                 Ok(Some(line)) => {
                     if line.trim().is_empty() {
                         continue;
@@ -199,7 +201,7 @@ where
                             if let Some(bus) = event_bus
                                 && req.op == "subscribe"
                             {
-                                if subscribe(&req, peer, events, bus).is_err() {
+                                if subscribe(&req, peer, events, bus, &mut scratch).is_err() {
                                     break;
                                 }
                                 continue;
@@ -209,19 +211,12 @@ where
                                 unsubscribe(&req, events, bus)
                             } else {
                                 let req_id = req.id;
-                                let token = CancelToken::default();
-                                events.set_cancel_token(token.clone());
-                                let key = req_id.map(|id| (peer.pid, id));
-                                if let Some(k) = key
-                                    && let Ok(mut map) = in_flight.lock()
-                                {
-                                    map.entry(k).or_default().push(token.clone());
+                                if req_id.is_some() {
+                                    registration.get_or_insert_with(|| {
+                                        in_flight.register(peer.pid, &events.active_cancel)
+                                    });
                                 }
-                                let _guard = CancelGuard {
-                                    in_flight,
-                                    key,
-                                    token,
-                                };
+                                let _guard = events.active_cancel.begin(req_id);
                                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                     (self.handler)(req, peer, events)
                                 })) {
@@ -237,7 +232,7 @@ where
                             Response::err(ErrorCode::InvalidRequest, format!("invalid json: {e}"))
                         }
                     };
-                    if events.send_response(&resp).is_err() {
+                    if events.send_response_using(&resp, &mut scratch).is_err() {
                         break;
                     }
                 }

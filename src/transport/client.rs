@@ -9,7 +9,7 @@ use std::os::unix::net::UnixStream;
 
 use crate::protocol::{Event, Request, Response, StreamFrame};
 
-use super::framing::{read_bounded_line, write_frame};
+use super::framing;
 use super::{DEFAULT_MAX_LINE_BYTES, TransportError};
 
 /// Hard upper bound for total per-call deadline in [`Session::call_with_events`].
@@ -27,6 +27,7 @@ type TimeoutSetter = Box<dyn Fn(Option<Duration>) -> io::Result<()> + Send>;
 pub struct Session {
     reader: BufReader<Box<dyn io::Read + Send>>,
     last_frame_bytes: usize,
+    scratch: Vec<u8>,
     writer: Box<dyn Write + Send>,
     max_line_bytes: usize,
     io_timeout: Duration,
@@ -39,12 +40,14 @@ impl Session {
 
     /// Sends a request without waiting for a response (useful before reading streamed events).
     pub fn send_request(&mut self, req: &Request) -> Result<(), TransportError> {
-        write_frame(&mut self.writer, req)
+        framing::write_using(&mut self.writer, req, usize::MAX, &mut self.scratch)
     }
 
     /// Reads the next NDJSON frame ([`Response`] or push [`Event`]) from the session.
     pub fn read_frame(&mut self) -> Result<Option<StreamFrame>, TransportError> {
-        let Some(line) = read_bounded_line(&mut self.reader, self.max_line_bytes)? else {
+        let Some(line) =
+            framing::read_line(&mut self.reader, self.max_line_bytes, &mut self.scratch)?
+        else {
             return Ok(None);
         };
         self.last_frame_bytes = line.len();
@@ -225,7 +228,7 @@ impl Session {
                 )))
             })?;
 
-        write_frame_classified(&mut self.writer, req)?;
+        write_frame_classified(&mut self.writer, req, &mut self.scratch)?;
 
         let res = self.read_response_until_deadline(req.id, deadline, &mut on_event);
         self.restore_read_timeout();
@@ -320,11 +323,9 @@ impl Session {
 fn write_frame_classified<W: Write, T: serde::Serialize>(
     writer: &mut W,
     value: &T,
+    bytes: &mut Vec<u8>,
 ) -> Result<(), CallError> {
-    let mut json = serde_json::to_string(value)
-        .map_err(|e| CallError::BeforeSend(TransportError::Serde(e)))?;
-    json.push('\n');
-    let bytes = json.as_bytes();
+    framing::encode(bytes, value).map_err(|e| CallError::BeforeSend(TransportError::Serde(e)))?;
     let mut written = 0usize;
     while written < bytes.len() {
         match writer.write(&bytes[written..]) {
@@ -401,21 +402,27 @@ impl Client {
     /// Opens a persistent [`Session`] to the server.
     #[cfg(unix)]
     pub fn connect_session(&self) -> Result<Session, TransportError> {
-        let stream = UnixStream::connect(&self.socket_path)?;
+        Ok(self.session_from_stream(UnixStream::connect(&self.socket_path)?))
+    }
+
+    #[cfg(unix)]
+    fn session_from_stream(&self, stream: UnixStream) -> Session {
         let _ = stream.set_read_timeout(Some(self.timeout));
         let _ = stream.set_write_timeout(Some(self.timeout));
-        let writer = stream.try_clone()?;
-        let timeout_stream = stream.try_clone()?;
+        let stream = super::unix::SharedStream(stream.into());
+        let writer = stream.clone();
+        let timeout_stream = stream.0.clone();
         let set_read_timeout: TimeoutSetter =
             Box::new(move |dur| timeout_stream.set_read_timeout(dur));
-        Ok(Session {
+        Session {
             last_frame_bytes: 0,
+            scratch: Vec::new(),
             reader: BufReader::new(Box::new(stream)),
             writer: Box::new(writer),
             max_line_bytes: self.max_line_bytes,
             io_timeout: self.timeout,
             set_read_timeout: Some(set_read_timeout),
-        })
+        }
     }
 
     /// Opens a persistent [`Session`] to a Windows Named Pipe server.
@@ -428,6 +435,7 @@ impl Client {
         let writer = file.try_clone()?;
         Ok(Session {
             last_frame_bytes: 0,
+            scratch: Vec::new(),
             reader: BufReader::new(Box::new(file)),
             writer: Box::new(writer),
             max_line_bytes: self.max_line_bytes,

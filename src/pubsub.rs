@@ -10,7 +10,7 @@ pub use changes::ChangePublisher;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -51,6 +51,8 @@ type Filter = dyn Fn(PeerCred, &Request, &Event) -> bool + Send + Sync;
 
 struct Delivery {
     event: Arc<Event>,
+    // Live subscribers share the wire bytes. History retains only the event.
+    encoded: Option<Arc<OnceLock<Vec<u8>>>>,
     auth: Option<Authorization>,
     latest: Option<Arc<str>>,
 }
@@ -81,7 +83,6 @@ impl Queue {
     }
 }
 
-#[derive(Clone)]
 struct SubscriberEntry {
     auth: Option<Authorization>,
     queue: Option<Queue>,
@@ -106,7 +107,7 @@ struct BusInner {
     next_seq: AtomicU64,
     max_subscribers: usize,
     publish_timeout_ms: AtomicU64,
-    entries: Mutex<Vec<SubscriberEntry>>,
+    entries: Mutex<Vec<Arc<SubscriberEntry>>>,
     filter: Mutex<Option<Arc<Filter>>>,
     subscribe_auth: Mutex<Option<Arc<SubscribeAuthFn>>>,
 }
@@ -322,14 +323,21 @@ impl EventBus {
             .name("tieline-delivery".into())
             .spawn(move || {
                 while rx.recv().is_ok() {
-                    let Delivery { event, auth, .. } = pending.lock().unwrap().pop_front().unwrap();
+                    let Delivery {
+                        event,
+                        encoded,
+                        auth,
+                        ..
+                    } = pending.lock().unwrap().pop_front().unwrap();
                     let Some(inner) = weak.upgrade() else {
                         break;
                     };
                     let bus = EventBus { inner };
                     if !bus.allowed(&auth)
                         || (bus.accepts(&auth, &event)
-                            && sender.send_timeout(&event, bus.publish_timeout()).is_err())
+                            && sender
+                                .send_published(&event, bus.publish_timeout(), encoded.as_deref())
+                                .is_err())
                     {
                         sender.disconnect();
                         break;
@@ -368,13 +376,13 @@ impl EventBus {
         if queue.is_none() && self.inner.queue_capacity.load(Ordering::Acquire) > 0 {
             return None;
         }
-        entries.push(SubscriberEntry {
+        entries.push(Arc::new(SubscriberEntry {
             queue,
             auth,
             id,
             topics: normalized.clone(),
             sender: sender.clone(),
-        });
+        }));
         Some(Subscription {
             id,
             topics: normalized,
@@ -443,7 +451,7 @@ impl EventBus {
         Ok((Response::ok(data), replay))
     }
 
-    fn entries(&self) -> std::sync::MutexGuard<'_, Vec<SubscriberEntry>> {
+    fn entries(&self) -> std::sync::MutexGuard<'_, Vec<Arc<SubscriberEntry>>> {
         self.inner
             .entries
             .lock()

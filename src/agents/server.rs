@@ -87,7 +87,7 @@ impl Runtime {
             if session != Some(json!(who.session_id)) {
                 return denied();
             }
-            if req.params.to_string().len() + 1024 > max_line {
+            if crate::protocol::size::json_len(&req.params) + 1024 > max_line {
                 return invalid("payload too large for coordination frames");
             }
             let read = req.op == "resource.read";

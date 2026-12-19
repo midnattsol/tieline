@@ -32,10 +32,13 @@ pub(super) fn expiry(p: &Value) -> Result<u64, Response> {
 
 impl Conversation {
     pub(super) fn presence(&mut self, who: &Identity, req: Request, limit: usize) -> ResultData {
-        let p = req.params;
+        let mut p = req.params;
         let time = now();
         if req.op == "agent.find" {
-            let filter: Vec<String> = parse(p.get("capabilities").cloned().unwrap_or(json!([])))?;
+            let filter: Vec<String> = match p.get_mut("capabilities") {
+                Some(v) => parse(v.take())?,
+                None => Vec::new(),
+            };
             let status = p["status"].as_str();
             let after = p["after"].as_str().unwrap_or("");
             let agents: Vec<_> = self
@@ -65,7 +68,7 @@ impl Conversation {
             self.agents.remove(&who.agent);
             return Ok(json!({}));
         }
-        let capabilities: Vec<String> = parse(p["capabilities"].clone())?;
+        let capabilities: Vec<String> = parse(p["capabilities"].take())?;
         let status = p["status"].as_str().unwrap_or("available");
         if !valid(status)
             || capabilities.len() > 64

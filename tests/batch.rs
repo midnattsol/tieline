@@ -113,3 +113,28 @@ fn measure_reads() {
     drop((session, server));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn batch_preserves_delta_fields_null_and_escaped_payloads_at_exact_limit() {
+    let req = Request::new(
+        "batch",
+        json!({"requests":[{"op":"read"},{"op":"read","cursor":1}]}),
+    );
+    let handle = |r: Request| {
+        if r.cursor.is_some() {
+            Response::ok(json!(null))
+        } else {
+            Response::ok_delta(json!({"雪\n":["\u{0001}\"\\", -1.25]}), 7, true).with_id(Some(42))
+        }
+    };
+    let expected = json!([
+        handle(Request::new("read", json!({}))).with_id(None),
+        Response::ok(json!(null))
+    ]);
+    let len = serde_json::to_vec(&expected).unwrap().len();
+    assert_eq!(
+        read_batch(&req, &[spec("read")], len, handle).data,
+        Some(expected)
+    );
+    assert!(!read_batch(&req, &[spec("read")], len - 1, handle).ok);
+}

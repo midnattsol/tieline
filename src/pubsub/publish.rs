@@ -44,16 +44,17 @@ impl EventBus {
             let seq = self.inner.next_seq.fetch_add(1, Ordering::AcqRel);
             event = event.with_seq(seq);
         }
+        let event = Arc::new(event);
         if let Some(h) = history.as_mut() {
             if h.events.len() == h.capacity {
                 h.events.pop_front();
             }
-            h.events.push_back(Arc::new(event.clone()));
+            h.events.push_back(event.clone());
         }
-        let targets: Vec<SubscriberEntry> = {
+        let targets: Vec<Arc<SubscriberEntry>> = {
             let mut entries = self.entries();
             entries.retain(|e| !e.sender.is_closed());
-            let mut matching: Vec<SubscriberEntry> = Vec::new();
+            let mut matching = Vec::new();
             for entry in entries.iter() {
                 if entry
                     .topics
@@ -68,26 +69,31 @@ impl EventBus {
 
         drop(history);
         let publish_timeout = self.publish_timeout();
-        let mut delivered: Vec<EventSender> = Vec::new();
+        let mut delivered: Vec<&EventSender> = Vec::with_capacity(targets.len());
         let mut had_failure = false;
-        let event = Arc::new(event);
-        for entry in targets {
-            let sender = entry.sender;
-            if delivered.iter().any(|s| s.same_session(&sender)) {
+        // Encode lazily after authorization. Coalesced or filtered events
+        // may never reach a writer, and a single target needs no cache.
+        let encoded = (targets.len() > 1).then(|| Arc::new(OnceLock::new()));
+        for entry in &targets {
+            let sender = &entry.sender;
+            if delivered.iter().any(|s| s.same_session(sender)) {
                 continue;
             }
             let accepted = if !self.allowed(&entry.auth) {
                 false
             } else if !self.accepts(&entry.auth, &event) {
                 continue;
-            } else if let Some(queue) = entry.queue {
+            } else if let Some(queue) = &entry.queue {
                 queue.push(Delivery {
                     event: event.clone(),
-                    auth: entry.auth,
+                    encoded: encoded.clone(),
+                    auth: entry.auth.clone(),
                     latest: latest.clone(),
                 })
             } else {
-                sender.send_timeout(&event, publish_timeout).is_ok()
+                sender
+                    .send_published(&event, publish_timeout, encoded.as_deref())
+                    .is_ok()
             };
             if accepted {
                 delivered.push(sender);

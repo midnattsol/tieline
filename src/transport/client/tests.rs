@@ -4,26 +4,18 @@ use serde_json::json;
 
 fn make_pair_session(server_frames: Vec<String>) -> (Session, std::thread::JoinHandle<()>) {
     let (client_sock, mut server_sock) = UnixStream::pair().expect("unix pair");
-    let _ = client_sock.set_read_timeout(Some(Duration::from_secs(2)));
-    let writer = client_sock.try_clone().expect("clone writer");
-    let timeout_stream = client_sock.try_clone().expect("clone timeout");
     let handle = std::thread::spawn(move || {
-        let mut r = BufReader::new(server_sock.try_clone().expect("clone reader"));
-        let _ = read_bounded_line(&mut r, DEFAULT_MAX_LINE_BYTES);
+        let mut r = BufReader::new(&server_sock);
+        let _ = crate::read_bounded_line(&mut r, DEFAULT_MAX_LINE_BYTES);
         for frame in server_frames {
             let _ = server_sock.write_all(frame.as_bytes());
             let _ = server_sock.write_all(b"\n");
             let _ = server_sock.flush();
         }
     });
-    let session = Session {
-        last_frame_bytes: 0,
-        reader: BufReader::new(Box::new(client_sock)),
-        writer: Box::new(writer),
-        max_line_bytes: DEFAULT_MAX_LINE_BYTES,
-        io_timeout: Duration::from_secs(2),
-        set_read_timeout: Some(Box::new(move |d| timeout_stream.set_read_timeout(d))),
-    };
+    let session = Client::new("unused")
+        .with_timeout(Duration::from_secs(2))
+        .session_from_stream(client_sock);
     (session, handle)
 }
 
@@ -95,7 +87,7 @@ fn write_frame_classified_treats_partial_write_and_timeout_as_ambiguous_after_se
         flush_err: None,
     };
     assert!(matches!(
-        write_frame_classified(&mut w_pipe, &req),
+        write_frame_classified(&mut w_pipe, &req, &mut Vec::new()),
         Err(CallError::BeforeSend(_))
     ));
 
@@ -106,7 +98,7 @@ fn write_frame_classified_treats_partial_write_and_timeout_as_ambiguous_after_se
         flush_err: None,
     };
     assert!(matches!(
-        write_frame_classified(&mut w_timeout, &req),
+        write_frame_classified(&mut w_timeout, &req, &mut Vec::new()),
         Err(CallError::AfterSend(_))
     ));
 
@@ -117,7 +109,7 @@ fn write_frame_classified_treats_partial_write_and_timeout_as_ambiguous_after_se
         flush_err: None,
     };
     assert!(matches!(
-        write_frame_classified(&mut w_partial, &req),
+        write_frame_classified(&mut w_partial, &req, &mut Vec::new()),
         Err(CallError::AfterSend(_))
     ));
 
@@ -128,7 +120,7 @@ fn write_frame_classified_treats_partial_write_and_timeout_as_ambiguous_after_se
         flush_err: Some(io::ErrorKind::BrokenPipe),
     };
     assert!(matches!(
-        write_frame_classified(&mut w_flush, &req),
+        write_frame_classified(&mut w_flush, &req, &mut Vec::new()),
         Err(CallError::AfterSend(_))
     ));
 }

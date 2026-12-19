@@ -432,3 +432,45 @@ fn latest_coalesces_only_pending_state_and_preserves_history() {
     drop((s, replay, server));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn shared_frame_respects_each_writer_limit_and_preserves_history() {
+    for capacity in [0, 4] {
+        let dir = std::env::temp_dir().join(format!("tl-limit-{capacity}-{}", std::process::id()));
+        let bus = EventBus::with_history(4).with_delivery_queue(capacity);
+        let bind = |name: &str, limit| {
+            let path = dir.join(name);
+            let mut cfg = ServerConfig::new(&path).with_event_bus(bus.clone());
+            cfg.max_line_bytes = limit;
+            let server = Server::bind(cfg, |_| Response::ok(json!({}))).unwrap();
+            (server, tieline::Client::new(path))
+        };
+        let (large_server, large) = bind("large.sock", 8192);
+        let (small_server, small) = bind("small.sock", 1024);
+        let mut a = large.connect_session().unwrap();
+        let mut b = small.connect_session().unwrap();
+        let mut c = large.connect_session().unwrap();
+        for session in [&mut a, &mut b, &mut c] {
+            session.subscribe(&["build"]).unwrap();
+        }
+        let payload = json!("雪\n".repeat(512));
+        bus.publish("build", payload.clone());
+        let timeout = Duration::from_secs(2);
+        assert!(b.read_event_timeout(timeout).unwrap().is_none());
+        let mut replay = large.connect_session().unwrap();
+        assert_eq!(
+            replay
+                .subscribe_from(&["build"], 0, None, None)
+                .unwrap()
+                .replayed,
+            1
+        );
+        for session in [&mut a, &mut c, &mut replay] {
+            let event = session.read_event_timeout(timeout).unwrap().unwrap();
+            assert_eq!(event.seq, Some(1));
+            assert_eq!(event.data, payload);
+        }
+        drop((a, b, c, replay, large_server, small_server));
+        std::fs::remove_dir(dir).unwrap();
+    }
+}

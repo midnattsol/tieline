@@ -26,7 +26,8 @@ transports alone does not guarantee savings compared with MCP.
   incremental reads and output limits are available through that bridge.
 
 See [local measurements](docs/operations.md#reproduce-the-checks) for the
-latency of one workload. Measure token costs with the target model and the
+latency of one workload and [IPC benchmarks](docs/performance.md) for CPU,
+allocations and latency by payload. Measure token costs with the target model and the
 actual prompts, tool definitions and results used by the host.
 
 ## Installation

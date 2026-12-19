@@ -33,9 +33,9 @@ impl Conversation {
         limit: usize,
         out: &mut Vec<Event>,
     ) -> ResultData {
-        let p = req.params;
+        let mut p = req.params;
         if req.op == "capsule.import" {
-            let mut capsule: Capsule = parse(p["capsule"].clone())?;
+            let mut capsule: Capsule = parse(p["capsule"].take())?;
             if capsule.format != "tieline-capsule/1" || !valid(&capsule.task.id) {
                 return Err(invalid("invalid capsule"));
             }
@@ -63,8 +63,9 @@ impl Conversation {
             if self.jobs.contains_key(id) || p["revision"].as_u64() != Some(task.revision) {
                 return Err(invalid("stale revision or managed task"));
             }
-            let notes: Notes = parse(p["notes"].clone())?;
-            if serde_json::to_vec(&notes).unwrap().len() > 96000 {
+            let notes =
+                Notes::deserialize(&p["notes"]).map_err(|_| invalid("invalid parameters"))?;
+            if crate::protocol::size::serialized_len(&notes).unwrap() > 96000 {
                 return Err(invalid("notes exceed capsule budget"));
             }
             self.notes.insert(id.into(), notes);
@@ -84,7 +85,7 @@ impl Conversation {
         };
         if req.op == "capsule.export" {
             let value = json!(capsule);
-            if value.to_string().len() > 240000 {
+            if crate::protocol::size::json_len(&value) > 240000 {
                 return Err(invalid("capsule exceeds portable frame limit"));
             }
             return Ok(value);
@@ -109,7 +110,12 @@ fn budget(capsule: Capsule, p: &Value) -> ResultData {
         &["pending", "pending_tests", "files", "tests", "refs"],
         &["completed", "history"],
     ];
-    let mut keys: Vec<String> = parse(p.get("priority").cloned().unwrap_or(json!([])))?;
+    let mut keys = match p.get("priority") {
+        Some(value) => {
+            Vec::<String>::deserialize(value).map_err(|_| invalid("invalid parameters"))?
+        }
+        None => Vec::new(),
+    };
     if level > 4 || keys.len() > 32 {
         return Err(invalid("invalid level or priority"));
     }
@@ -119,13 +125,13 @@ fn budget(capsule: Capsule, p: &Value) -> ResultData {
         }
     }
     let mut fields = json!(capsule.notes);
-    fields
-        .as_object_mut()
-        .unwrap()
-        .extend(json!(capsule.task).as_object().unwrap().clone());
+    if let Value::Object(task) = json!(capsule.task) {
+        fields.as_object_mut().unwrap().extend(task);
+    }
     let mut context = json!({});
     let mut omitted = false;
-    let mut remaining = (max * scale).min(200000) as usize;
+    let limit = (max * scale).min(200000) as usize;
+    let mut remaining = limit;
     if remaining < 2 {
         return Err(invalid("budget too small"));
     }
@@ -139,7 +145,7 @@ fn budget(capsule: Capsule, p: &Value) -> ResultData {
         }
         let size = key.len()
             + 3
-            + value.to_string().len()
+            + crate::protocol::size::json_len(&value)
             + usize::from(!context.as_object().unwrap().is_empty());
         if size <= remaining {
             context[key] = value;
@@ -148,7 +154,7 @@ fn budget(capsule: Capsule, p: &Value) -> ResultData {
             omitted = true;
         }
     }
-    let bytes = context.to_string().len();
+    let bytes = limit - remaining;
     Ok(
         json!({"context":context,"estimated_tokens":(bytes as u64).div_ceil(scale),"bytes":bytes,"omitted":omitted||level<4}),
     )

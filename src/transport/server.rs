@@ -1,6 +1,5 @@
 //! Local `tieline` NDJSON server, cooperative cancellation, and streaming `EventSender`.
 
-use std::collections::HashMap;
 use std::io::{self, BufReader, Write};
 use std::path::{Path, PathBuf};
 #[cfg(any(unix, windows))]
@@ -19,11 +18,8 @@ use crate::pubsub::EventBus;
 
 #[cfg(unix)]
 use super::discovery::verify_peer_credentials;
-use super::framing::{read_bounded_line, write_bounded_frame, write_frame};
+use super::framing::{self, write_bounded_frame, write_frame};
 use super::{DEFAULT_MAX_CONCURRENT_CLIENTS, DEFAULT_MAX_LINE_BYTES, PeerCred, TransportError};
-
-#[cfg(any(unix, windows))]
-type InFlightMap = Mutex<HashMap<(Option<u32>, u64), Vec<CancelToken>>>;
 
 /// Cooperative cancellation handle for in-flight blocking requests (e.g. `wait`).
 #[derive(Clone, Default)]
@@ -49,10 +45,12 @@ impl CancelToken {
 pub struct EventSender {
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     closed: Arc<AtomicBool>,
-    active_cancel: Arc<Mutex<CancelToken>>,
+    active_cancel: Arc<cancellation::Active>,
     max_line_bytes: usize,
     #[cfg(unix)]
-    peer_stream: Option<(Duration, Arc<UnixStream>)>,
+    peer_stream: Arc<UnixStream>,
+    #[cfg(unix)]
+    io_timeout: Duration,
 }
 
 impl EventSender {
@@ -61,35 +59,32 @@ impl EventSender {
         Self {
             writer: Arc::new(Mutex::new(Box::new(writer))),
             closed: Arc::new(AtomicBool::new(false)),
-            active_cancel: Arc::new(Mutex::new(CancelToken::default())),
+            active_cancel: Arc::default(),
             max_line_bytes,
         }
     }
 
     #[cfg(unix)]
     pub(super) fn new_unix(
-        writer: UnixStream,
+        writer: super::unix::SharedStream,
         io_timeout: Duration,
         max_line_bytes: usize,
-    ) -> io::Result<Self> {
-        let peer_stream = Arc::new(writer.try_clone()?);
-        Ok(Self {
+    ) -> Self {
+        Self {
+            peer_stream: writer.0.clone(),
             writer: Arc::new(Mutex::new(Box::new(writer))),
             closed: Arc::new(AtomicBool::new(false)),
-            active_cancel: Arc::new(Mutex::new(CancelToken::default())),
+            active_cancel: Arc::default(),
             max_line_bytes,
-            peer_stream: Some((io_timeout, peer_stream)),
-        })
+            io_timeout,
+        }
     }
 
     /// Returns `true` once the client session has disconnected or closed.
     pub fn is_closed(&self) -> bool {
         let closed = self.closed.load(Ordering::Acquire);
         #[cfg(unix)]
-        if !closed
-            && let Some((_, ref stream)) = self.peer_stream
-            && is_unix_peer_disconnected(stream)
-        {
+        if !closed && is_unix_peer_disconnected(&self.peer_stream) {
             self.mark_closed();
             return true;
         }
@@ -98,21 +93,12 @@ impl EventSender {
 
     /// Returns `true` if the current in-flight request was cancelled (`op: "cancel"`) or closed.
     pub fn is_cancelled(&self) -> bool {
-        self.is_closed() || self.active_cancel.lock().is_ok_and(|t| t.is_cancelled())
+        self.is_closed() || self.active_cancel.is_cancelled()
     }
 
     /// Returns a cloneable [`CancelToken`] for the current in-flight request.
     pub fn cancel_token(&self) -> CancelToken {
-        self.active_cancel
-            .lock()
-            .map(|t| t.clone())
-            .unwrap_or_default()
-    }
-
-    fn set_cancel_token(&self, token: CancelToken) {
-        if let Ok(mut slot) = self.active_cancel.lock() {
-            *slot = token;
-        }
+        self.active_cancel.token()
     }
 
     fn mark_closed(&self) {
@@ -122,8 +108,8 @@ impl EventSender {
     pub(crate) fn disconnect(&self) {
         self.mark_closed();
         #[cfg(unix)]
-        if let Some((_, stream)) = &self.peer_stream {
-            let _ = stream.shutdown(std::net::Shutdown::Both);
+        {
+            let _ = self.peer_stream.shutdown(std::net::Shutdown::Both);
         }
     }
 
@@ -133,16 +119,30 @@ impl EventSender {
 
     /// Pushes a single NDJSON [`Event`] frame to the connected client.
     pub fn send(&self, event: &Event) -> Result<(), TransportError> {
-        self.send_inner(event, None)
+        self.send_inner(event, None, None)
     }
 
     /// Pushes a single NDJSON [`Event`] frame with a bounded write timeout (Unix sockets),
     /// preventing slow or stalled consumers from blocking fan-out publishers.
     pub fn send_timeout(&self, event: &Event, timeout: Duration) -> Result<(), TransportError> {
-        self.send_inner(event, Some(timeout))
+        self.send_inner(event, Some(timeout), None)
     }
 
-    fn send_inner(&self, event: &Event, timeout: Option<Duration>) -> Result<(), TransportError> {
+    pub(crate) fn send_published(
+        &self,
+        event: &Event,
+        timeout: Duration,
+        encoded: Option<&std::sync::OnceLock<Vec<u8>>>,
+    ) -> Result<(), TransportError> {
+        self.send_inner(event, Some(timeout), encoded)
+    }
+
+    fn send_inner(
+        &self,
+        event: &Event,
+        timeout: Option<Duration>,
+        encoded: Option<&std::sync::OnceLock<Vec<u8>>>,
+    ) -> Result<(), TransportError> {
         if self.is_closed() {
             return Err(TransportError::Io(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -157,15 +157,24 @@ impl EventSender {
             return Err(io::Error::from(io::ErrorKind::BrokenPipe).into());
         }
         #[cfg(unix)]
-        if let (Some(override_dur), Some((_, stream))) = (timeout, &self.peer_stream) {
-            let _ = stream.set_write_timeout(Some(override_dur));
+        if let Some(override_dur) = timeout {
+            let _ = self.peer_stream.set_write_timeout(Some(override_dur));
         }
         #[cfg(not(unix))]
         let _ = timeout;
-        let res = write_bounded_frame(&mut *w, event, self.max_line_bytes);
+        let res = if let Some(cache) = encoded {
+            let frame = cache.get_or_init(|| {
+                let mut bytes = Vec::with_capacity(128);
+                framing::encode(&mut bytes, event).expect("event contains only JSON values");
+                bytes
+            });
+            framing::write_encoded(&mut *w, frame, self.max_line_bytes)
+        } else {
+            write_bounded_frame(&mut *w, event, self.max_line_bytes)
+        };
         #[cfg(unix)]
-        if let (Some(_), Some((default_dur, stream))) = (timeout, &self.peer_stream) {
-            let _ = stream.set_write_timeout(Some(*default_dur));
+        if timeout.is_some() {
+            let _ = self.peer_stream.set_write_timeout(Some(self.io_timeout));
         }
         if matches!(res, Err(TransportError::Io(_) | TransportError::Serde(_))) {
             self.mark_closed();
@@ -174,11 +183,19 @@ impl EventSender {
     }
 
     fn send_response(&self, resp: &Response) -> Result<(), TransportError> {
+        self.send_response_using(resp, &mut Vec::new())
+    }
+
+    fn send_response_using(
+        &self,
+        resp: &Response,
+        buf: &mut Vec<u8>,
+    ) -> Result<(), TransportError> {
         let mut w = self
             .writer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let res = match write_bounded_frame(&mut *w, resp, self.max_line_bytes) {
+        let res = match framing::write_using(&mut *w, resp, self.max_line_bytes, buf) {
             Err(TransportError::FrameTooLarge(limit)) => {
                 let fallback = Response::err(
                     ErrorCode::Internal,
@@ -324,9 +341,17 @@ impl Server {
                     let mut stream = match incoming {
                         Ok(s) => s,
                         Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(_) => {
+                        Err(err) => {
                             if clients.shutdown.load(Ordering::Acquire) {
                                 break;
+                            }
+                            // Resource exhaustion makes accept fail immediately until
+                            // another connection closes. Avoid spinning a CPU meanwhile.
+                            if matches!(
+                                err.raw_os_error(),
+                                Some(libc::EMFILE | libc::ENFILE | libc::ENOMEM | libc::ENOBUFS)
+                            ) {
+                                thread::sleep(Duration::from_millis(25));
                             }
                             continue;
                         }
@@ -448,28 +473,6 @@ fn is_unix_peer_disconnected(stream: &UnixStream) -> bool {
     n == 0
 }
 
-#[cfg(any(unix, windows))]
-struct CancelGuard<'a> {
-    in_flight: &'a InFlightMap,
-    key: Option<(Option<u32>, u64)>,
-    token: CancelToken,
-}
-
-#[cfg(any(unix, windows))]
-impl Drop for CancelGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(key) = self.key
-            && let Ok(mut map) = self.in_flight.lock()
-            && let Some(list) = map.get_mut(&key)
-        {
-            list.retain(|t| !Arc::ptr_eq(&t.flag, &self.token.flag));
-            if list.is_empty() {
-                map.remove(&key);
-            }
-        }
-    }
-}
-
 #[cfg(unix)]
 fn bind_unix_listener(config: &ServerConfig) -> Result<UnixListener, TransportError> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -512,6 +515,7 @@ fn bind_unix_listener(config: &ServerConfig) -> Result<UnixListener, TransportEr
     Ok(listener)
 }
 
+mod cancellation;
 #[cfg(any(unix, windows))]
 mod session;
 #[cfg(any(unix, windows))]

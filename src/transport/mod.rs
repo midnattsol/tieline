@@ -8,6 +8,8 @@ mod client;
 mod discovery;
 mod framing;
 mod server;
+#[cfg(unix)]
+mod unix;
 #[cfg(windows)]
 mod windows;
 

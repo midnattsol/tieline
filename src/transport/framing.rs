@@ -1,5 +1,6 @@
 //! Bounded NDJSON framing helpers (single-syscall writes, OOM-safe line reads).
 
+use std::borrow::Cow;
 use std::io::{BufRead, Write};
 
 use super::TransportError;
@@ -11,23 +12,47 @@ pub fn read_bounded_line<R: BufRead>(
     max_bytes: usize,
 ) -> Result<Option<String>, TransportError> {
     let mut buf = Vec::new();
+    if !read_into(reader, max_bytes, &mut buf)? {
+        return Ok(None);
+    }
+    Ok(Some(String::from_utf8(buf).unwrap_or_else(|e| {
+        String::from_utf8_lossy(e.as_bytes()).into_owned()
+    })))
+}
+
+// A persistent session alternates reads and writes in the same scratch space.
+// Release unusually large frames instead of pinning their capacity indefinitely.
+fn reset(buf: &mut Vec<u8>) {
+    if buf.capacity() > super::DEFAULT_MAX_LINE_BYTES {
+        *buf = Vec::new();
+    } else {
+        buf.clear();
+    }
+}
+
+fn read_into<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+    buf: &mut Vec<u8>,
+) -> Result<bool, TransportError> {
+    reset(buf);
     loop {
         let available = reader.fill_buf()?;
         if available.is_empty() {
             if buf.is_empty() {
-                return Ok(None);
+                return Ok(false);
             }
             break;
         }
         if let Some(nl) = available.iter().position(|&b| b == b'\n') {
-            if buf.len() + nl > max_bytes {
+            if nl > max_bytes - buf.len() {
                 return Err(TransportError::FrameTooLarge(max_bytes));
             }
             buf.extend_from_slice(&available[..nl]);
             reader.consume(nl + 1);
             break;
         }
-        if buf.len() + available.len() > max_bytes {
+        if available.len() > max_bytes - buf.len() {
             return Err(TransportError::FrameTooLarge(max_bytes));
         }
         buf.extend_from_slice(available);
@@ -37,7 +62,52 @@ pub fn read_bounded_line<R: BufRead>(
     if buf.last() == Some(&b'\r') {
         buf.pop();
     }
-    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+    Ok(true)
+}
+
+pub(super) fn read_line<'a, R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+    buf: &'a mut Vec<u8>,
+) -> Result<Option<Cow<'a, str>>, TransportError> {
+    if !read_into(reader, max_bytes, buf)? {
+        return Ok(None);
+    }
+    Ok(Some(match std::str::from_utf8(buf) {
+        Ok(s) => Cow::Borrowed(s),
+        Err(_) => String::from_utf8_lossy(buf),
+    }))
+}
+
+pub(super) fn encode<T: serde::Serialize>(buf: &mut Vec<u8>, value: &T) -> serde_json::Result<()> {
+    reset(buf);
+    serde_json::to_writer(&mut *buf, value)?;
+    buf.push(b'\n');
+    Ok(())
+}
+
+pub(super) fn write_encoded<W: Write>(
+    writer: &mut W,
+    bytes: &[u8],
+    max_bytes: usize,
+) -> Result<(), TransportError> {
+    // The limit excludes the trailing newline.
+    if bytes.len() - 1 > max_bytes {
+        return Err(TransportError::FrameTooLarge(max_bytes));
+    }
+    writer.write_all(bytes)?;
+    writer.flush()?;
+    Ok(())
+}
+
+pub(super) fn write_using<W: Write, T: serde::Serialize>(
+    writer: &mut W,
+    value: &T,
+    max_bytes: usize,
+    buf: &mut Vec<u8>,
+) -> Result<(), TransportError> {
+    encode(buf, value)?;
+    write_encoded(writer, buf, max_bytes)
 }
 
 /// Writes a serialized NDJSON frame followed by `\n` in a single write syscall.
@@ -45,11 +115,7 @@ pub fn write_frame<W: Write, T: serde::Serialize>(
     writer: &mut W,
     value: &T,
 ) -> Result<(), TransportError> {
-    let mut json = serde_json::to_string(value)?;
-    json.push('\n');
-    writer.write_all(json.as_bytes())?;
-    writer.flush()?;
-    Ok(())
+    write_bounded_frame(writer, value, usize::MAX)
 }
 
 /// Writes a serialized NDJSON frame only if its serialized byte length does not exceed `max_bytes`.
@@ -60,12 +126,33 @@ pub fn write_bounded_frame<W: Write, T: serde::Serialize>(
     value: &T,
     max_bytes: usize,
 ) -> Result<(), TransportError> {
-    let mut json = serde_json::to_string(value)?;
-    if json.len() > max_bytes {
-        return Err(TransportError::FrameTooLarge(max_bytes));
+    write_using(writer, value, max_bytes, &mut Vec::with_capacity(128))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::BufReader;
+
+    #[test]
+    fn scratch_reuse_handles_fragmentation_limits_and_invalid_utf8() {
+        let mut buf = Vec::with_capacity(super::super::DEFAULT_MAX_LINE_BYTES + 1);
+        let mut reader = BufReader::with_capacity(2, &b"abc\r\n\xff\nx"[..]);
+        assert!(matches!(
+            read_line(&mut reader, 4, &mut buf).unwrap(),
+            Some(Cow::Borrowed("abc"))
+        ));
+        assert!(buf.capacity() <= super::super::DEFAULT_MAX_LINE_BYTES);
+        let mut out = Vec::new();
+        assert!(matches!(
+            write_using(&mut out, &"ab", 3, &mut buf),
+            Err(TransportError::FrameTooLarge(3))
+        ));
+        assert!(out.is_empty());
+        write_using(&mut out, &"a", 3, &mut buf).unwrap();
+        assert_eq!(out, b"\"a\"\n");
+        assert_eq!(read_line(&mut reader, 1, &mut buf).unwrap().unwrap(), "�");
+        assert_eq!(read_line(&mut reader, 1, &mut buf).unwrap().unwrap(), "x");
+        assert!(read_line(&mut reader, 1, &mut buf).unwrap().is_none());
     }
-    json.push('\n');
-    writer.write_all(json.as_bytes())?;
-    writer.flush()?;
-    Ok(())
 }

@@ -63,6 +63,10 @@ jobs:
       - name: Test (all features)
         run: cargo test --all-features
 
+      - name: Validate concurrent replies, cancellation, admission and cleanup
+        if: matrix.os == 'ubuntu-latest'
+        run: TL_CLIENTS=100 TL_PATTERN=background TL_ROUNDS=1 timeout 90 cargo bench --locked --bench load
+
       - uses: actions/setup-node@v4
         if: matrix.os == 'ubuntu-latest'
         with:

@@ -44,7 +44,7 @@ pub fn read_batch(
     };
     let mut reads = Vec::with_capacity(items.len());
     for item in items {
-        let Ok(read) = serde_json::from_value::<Read>(item.clone()) else {
+        let Ok(read) = Read::deserialize(item) else {
             return invalid();
         };
         if !read.params.is_object()
@@ -70,11 +70,16 @@ pub fn read_batch(
         inner.cursor = read.cursor;
         inner.max_bytes = read.max_bytes;
         inner.token = req.token.clone();
-        let reply = dispatch(inner).with_id(None);
-        let value = serde_json::to_value(reply).expect("serializable response");
-        let bytes = serde_json::to_vec(&value).expect("serializable JSON");
-        let Some(left) = remaining.checked_sub(bytes.len() + usize::from(!results.is_empty()))
-        else {
+        let mut reply = dispatch(inner).with_id(None);
+        // Keep serde's envelope and move the existing payload instead of
+        // asking to_value to rebuild the whole subtree.
+        let data = reply.data.as_mut().map(Value::take);
+        let mut value = serde_json::to_value(reply).expect("serializable response");
+        if let Some(data) = data {
+            *value.get_mut("data").expect("present response data") = data;
+        }
+        let bytes = super::size::json_len(&value);
+        let Some(left) = remaining.checked_sub(bytes + usize::from(!results.is_empty())) else {
             return Response::err(ErrorCode::InvalidRequest, "batch exceeds response budget");
         };
         remaining = left;

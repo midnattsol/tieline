@@ -32,3 +32,12 @@ too_many_lines = "warn"
 [[bin]]
 name = "tieline"
 path = "src/bin/tieline/main.rs"
+
+[[bench]]
+name = "ipc"
+harness = false
+required-features = ["agents"]
+
+[[bench]]
+name = "load"
+harness = false

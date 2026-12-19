@@ -296,43 +296,88 @@ fn event_sender_marks_closed_when_client_disconnects() {
 
 #[cfg(unix)]
 #[test]
-fn cancel_op_aborts_in_flight_blocking_wait() {
+fn cancel_matches_only_live_requests_from_the_same_peer() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    const TARGET: u64 = u64::MAX;
+    #[cfg(target_os = "linux")]
+    if let Some(sock) = std::env::var_os("TIELINE_TEST_CANCEL_OTHER_PID") {
+        let reply = Client::new(sock).cancel(TARGET).unwrap();
+        assert_eq!(reply.data.unwrap()["cancelled"], false);
+        return;
+    }
+
     let dir = std::env::temp_dir().join(format!("tieline-cancel-{}", std::process::id()));
     let sock = dir.join("cancel.sock");
-
-    let server = Server::bind_streaming(ServerConfig::new(&sock), |req, _peer, events| {
-        if req.op == "wait" {
-            for _ in 0..200 {
-                if events.is_cancelled() {
-                    return Response::err(ErrorCode::Cancelled, "wait aborted by client");
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            Response::ok(json!({ "timed_out": true }))
+    let (ready, rx) = mpsc::channel();
+    let server = Server::bind_streaming(ServerConfig::new(&sock), move |_, _, events| {
+        let (release, gate) = mpsc::channel();
+        ready.send((events.cancel_token(), release)).unwrap();
+        gate.recv_timeout(Duration::from_secs(10)).unwrap();
+        if events.is_cancelled() {
+            Response::err(ErrorCode::Cancelled, "cancelled")
         } else {
             Response::ok(json!({}))
         }
     })
-    .expect("bind");
+    .unwrap();
+    let client = Client::new(&sock);
+    let start = |id| {
+        let mut session = client.connect_session().unwrap();
+        session
+            .send_request(&Request::new("wait", json!({})).with_id(id))
+            .unwrap();
+        let (token, release) = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        (token, move |cancelled: bool| {
+            let mut session = session;
+            release.send(()).unwrap();
+            let Some(StreamFrame::Response(reply)) = session.read_frame().unwrap() else {
+                panic!("missing reply")
+            };
+            assert_eq!(reply.id, Some(id));
+            if cancelled {
+                assert_eq!(reply.error.unwrap().code, ErrorCode::Cancelled);
+            } else {
+                assert!(reply.ok);
+            }
+        })
+    };
+    let (a, finish_a) = start(TARGET);
+    let (b, finish_b) = start(TARGET);
+    let (other, finish_other) = start(TARGET - 32);
+    let (_, finish_early) = start(TARGET);
+    finish_early(false);
 
-    let sock_clone = sock.clone();
-    let waiter = std::thread::spawn(move || {
-        Client::new(&sock_clone)
-            .call(&Request::new("wait", json!({})).with_id(77))
+    #[cfg(target_os = "linux")]
+    assert!(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cancel_matches_only_live_requests_from_the_same_peer"
+            ])
+            .env("TIELINE_TEST_CANCEL_OTHER_PID", &sock)
+            .status()
             .unwrap()
-    });
-
-    std::thread::sleep(std::time::Duration::from_millis(40));
-    let cancel_resp = Client::new(&sock).cancel(77).unwrap();
-    assert!(cancel_resp.ok);
-    assert_eq!(cancel_resp.data.unwrap()["cancelled"], true);
-
-    let wait_resp = waiter.join().unwrap();
-    assert!(!wait_resp.ok);
-    assert_eq!(wait_resp.error.unwrap().code, ErrorCode::Cancelled);
-
+            .success()
+    );
+    assert!(!a.is_cancelled() && !b.is_cancelled());
+    assert_eq!(
+        client.cancel(TARGET).unwrap().data.unwrap()["cancelled"],
+        true
+    );
+    assert!(a.is_cancelled() && b.is_cancelled() && !other.is_cancelled());
+    finish_a(true);
+    finish_b(true);
+    finish_other(false);
+    assert_eq!(
+        client.cancel(TARGET).unwrap().data.unwrap()["cancelled"],
+        false
+    );
+    let (fresh, finish_fresh) = start(TARGET);
+    assert!(!fresh.is_cancelled());
+    finish_fresh(false);
     drop(server);
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir(dir).unwrap();
 }
 
 #[cfg(unix)]

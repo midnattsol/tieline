@@ -149,9 +149,7 @@ pub fn slice_json_items<T: serde::Serialize>(
         if max_items != 0 && end - start == max_items {
             break;
         }
-        let bytes = serde_json::to_vec(item)
-            .map_err(|_| "invalid JSON item")?
-            .len()
+        let bytes = super::size::serialized_len(item).map_err(|_| "invalid JSON item")?
             + usize::from(end > start);
         if bytes > remaining {
             if end == start {

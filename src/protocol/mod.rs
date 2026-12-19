@@ -6,6 +6,7 @@ mod delta;
 mod frames;
 mod grants;
 mod projection;
+pub(crate) mod size;
 
 pub use batch::read_batch;
 pub use capabilities::Capabilities;
