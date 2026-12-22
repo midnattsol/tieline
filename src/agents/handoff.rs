@@ -174,13 +174,12 @@ impl Conversation {
         let p = &offer.proposal;
         let recipient = p.to == who.agent;
         if !recipient && offer.from != who.agent {
-            let mut error = denied();
             if req.op == "handoff.get" {
                 // A replayed ID may now belong to a different pair. Keep
                 // this distinct from loss of session access in the host.
-                error.data = Some(json!({"reason":"not_participant"}));
+                return Err(denied().with_reason("not_participant"));
             }
-            return Err(error);
+            return Err(denied());
         }
         if req
             .params

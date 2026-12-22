@@ -17,6 +17,13 @@ bindings use `libc` on Unix and `windows-sys` on Windows.
 
 ## Commit and recovery
 
+At startup the coordinator validates the frame limit and catalog, then
+recovers an existing store under its writer lock. It applies the proposed
+history limit in memory. The transport reserves the socket or pipe and
+starts a waiting listener before the coordinator publishes a checkpoint
+or resets the journal. New stores are created only after binding succeeds.
+Lease expiry, requests and subscriptions wait for initialization to finish.
+
 Serialize mutations and assign a global notification sequence under the same
 lock. In durable mode a single writer appends a synced NDJSON transaction
 with a sequence, epoch, session patches, new events and replay window length.

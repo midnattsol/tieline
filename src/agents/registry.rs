@@ -217,6 +217,12 @@ impl Runtime {
         }
     }
 
+    pub(super) fn activate_timer(&self, timer: &Timer) {
+        let worker = timer.worker.as_ref().unwrap().thread();
+        let _ = self.timer.set(worker.clone());
+        worker.unpark();
+    }
+
     pub(super) fn start_timer(self: &Arc<Self>) -> std::io::Result<Timer> {
         let runtime = self.clone();
         let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -224,9 +230,12 @@ impl Runtime {
         let thread = std::thread::Builder::new()
             .name("tieline-leases".into())
             .spawn(move || {
-                // Start expiration only once binding has succeeded.
-                std::thread::park();
                 while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                    // A spurious unpark must not expire a lease during startup.
+                    if runtime.timer.get().is_none() {
+                        std::thread::park();
+                        continue;
+                    }
                     let next = runtime.expire();
                     if stop.load(std::sync::atomic::Ordering::Acquire) {
                         break;
@@ -238,7 +247,6 @@ impl Runtime {
                     }
                 }
             })?;
-        let _ = self.timer.set(thread.thread().clone());
         Ok(Timer {
             stopped,
             worker: Some(thread),

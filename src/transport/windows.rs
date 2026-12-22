@@ -33,7 +33,7 @@ use windows_sys::Win32::{
     },
 };
 
-use super::server::{Connections, EventSender, Server, ServerConfig};
+use super::server::{EventSender, Server, ServerConfig};
 use super::{PeerCred, TransportError};
 use crate::protocol::{Request, Response};
 
@@ -320,7 +320,10 @@ impl Write for Pipe {
     }
 }
 
-pub(super) fn bind_named_pipe<F>(config: ServerConfig, handler: F) -> Result<Server, TransportError>
+pub(super) fn bind_named_pipe<F>(
+    config: ServerConfig,
+    init: impl FnOnce(&Server) -> Result<F, TransportError>,
+) -> Result<Server, TransportError>
 where
     F: Fn(Request, PeerCred, &EventSender) -> Response + Send + Sync + 'static,
 {
@@ -329,40 +332,36 @@ where
     let first = Pipe::listen(&name, true, timeout)?;
     let stop = Signal::new()?;
     let wake = stop.clone();
-    let clients = Connections::new(&config, handler);
-    let shutdown = clients.shutdown.clone();
-    let sessions = clients.sessions.clone();
-    let listener = thread::Builder::new()
-        .name("tieline-win-accept".into())
-        .spawn(move || {
-            let mut pipe = first;
-            while !clients.shutdown.load(Ordering::Acquire) {
-                let peer = pipe.connect(&wake);
-                // Keep at least one instance open until the next is created.
-                let next = loop {
-                    if clients.shutdown.load(Ordering::Acquire) {
-                        return;
-                    }
-                    if let Ok(next) = Pipe::listen(&name, false, timeout) {
-                        break next;
-                    }
-                    thread::sleep(Duration::from_millis(10));
-                };
-                if let Ok(peer) = peer {
-                    clients.accept(pipe, peer);
-                }
-                pipe = next;
-            }
-        })?;
-    Ok(Server {
-        socket_path: config.socket_path,
+    let mut server = Server {
+        socket_path: config.socket_path.clone(),
         stop,
-        listener: Some(listener),
-        sessions,
-        shutdown,
+        listener: None,
+        sessions: Arc::default(),
+        shutdown: Arc::default(),
         managed_bus: false,
-        event_bus: config.event_bus,
-    })
+        event_bus: config.event_bus.clone(),
+    };
+    server.launch(&config, init, "tieline-win-accept", move |clients| {
+        let mut pipe = first;
+        while !clients.shutdown.load(Ordering::Acquire) {
+            let peer = pipe.connect(&wake);
+            // Keep at least one instance open until the next is created.
+            let next = loop {
+                if clients.shutdown.load(Ordering::Acquire) {
+                    return;
+                }
+                if let Ok(next) = Pipe::listen(&name, false, timeout) {
+                    break next;
+                }
+                thread::sleep(Duration::from_millis(10));
+            };
+            if let Ok(peer) = peer {
+                clients.accept(pipe, peer);
+            }
+            pipe = next;
+        }
+    })?;
+    Ok(server)
 }
 
 pub(super) fn discover() -> Vec<super::ServiceEndpoint> {

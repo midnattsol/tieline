@@ -10,6 +10,62 @@ use tieline::{
     discover_services, tieline_pipe_path,
 };
 
+#[cfg(feature = "persistence")]
+#[test]
+fn rejected_pipe_and_frame_limit_preserve_durable_replay() {
+    use std::fs;
+    use tieline::{PeerCred, agents};
+
+    fn identity(token: Option<&str>, _: PeerCred) -> Option<agents::Identity> {
+        Some(agents::Identity {
+            agent: token?.into(),
+            session_id: "s".into(),
+        })
+    }
+
+    let pid = std::process::id();
+    let path = tieline_pipe_path("windows-durable", pid);
+    let dir = std::env::temp_dir().join(format!("tieline-durable-{pid}"));
+    let bind = |cfg, history| agents::bind_persistent(cfg, history, 16, &dir, identity);
+    let config = ServerConfig::new(&path);
+    let server = bind(config.clone(), 16).unwrap();
+    let client = Client::new(&path);
+    for id in ["one", "two", "three"] {
+        let req =
+            Request::new("agent.ping", json!({"session_id":"s","to":"b","id":id})).with_token("a");
+        assert!(client.call(&req).unwrap().ok);
+    }
+    let point = client
+        .call(&Request::new("agent.snapshot", json!({"session_id":"s"})).with_token("b"))
+        .unwrap()
+        .data
+        .unwrap();
+    assert_eq!(point["cursor"], 3);
+    assert!(server.shutdown(Duration::from_secs(2)));
+    let files = || ["state.json", "updates.wal"].map(|file| fs::read(dir.join(file)).unwrap());
+    let before = files();
+    let other = Server::bind(config.clone(), |_| Response::ok(json!(null))).unwrap();
+    assert!(bind(config.clone(), 1).is_err());
+    assert_eq!(files(), before);
+    assert!(other.shutdown(Duration::from_secs(2)));
+    let mut invalid = config.clone();
+    invalid.max_line_bytes = 4095;
+    assert!(bind(invalid, 1).is_err());
+    assert_eq!(files(), before);
+    let server = bind(config, 16).unwrap();
+    let mut session = client.connect_session().unwrap();
+    let ack = session
+        .subscribe_from(&["agent.s.b.*"], 1, point["epoch"].as_str(), Some("b"))
+        .unwrap();
+    assert_eq!(ack.replayed, 2);
+    for seq in [2, 3] {
+        assert_eq!(session.read_event().unwrap().unwrap().seq, Some(seq));
+    }
+    drop(session);
+    assert!(server.shutdown(Duration::from_secs(2)));
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn first_instance_is_exclusive_and_discoverable() {
     let pid = std::process::id();

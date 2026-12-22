@@ -1,5 +1,16 @@
 use super::*;
 
+fn durable_runtime(history: usize, limit: usize, dir: &Path) -> io::Result<Runtime> {
+    let mut runtime = Runtime::new(history, limit);
+    runtime.restore_store(dir)?;
+    runtime
+        .store
+        .as_ref()
+        .unwrap()
+        .save(runtime.state.get_mut().unwrap(), || Ok(()))?;
+    Ok(runtime)
+}
+
 fn apply_and_check(runtime: &Runtime, agent: &str, op: &str, mut params: Value) -> Value {
     let cursor = params
         .as_object_mut()
@@ -35,7 +46,9 @@ fn replay_matches_live_state_after_each_mutation() {
     ));
     let mut runtime = Runtime::new(4, 100);
     let store = Store::open(&dir).unwrap();
-    store.save(runtime.state.get_mut().unwrap()).unwrap();
+    store
+        .save(runtime.state.get_mut().unwrap(), || Ok(()))
+        .unwrap();
     runtime.store = Some(store);
     let request = |agent, op, params| apply_and_check(&runtime, agent, op, params);
     let large = "🐈".repeat(8192);

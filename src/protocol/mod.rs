@@ -15,6 +15,7 @@ pub use delta::{
     DeltaSlice, ForwardPage, slice_delta_forward, slice_delta_lines, slice_json_items,
 };
 pub use frames::{ErrorCode, ErrorInfo, Event, Request, Response, StreamFrame, WaitCondition};
+pub(crate) use grants::constant_time_eq;
 pub use grants::{CapabilityScope, Grant, GrantTable, unix_now_secs};
 pub use manifest::{Manifest, OpEffect, OpSpec};
 pub use projection::project_fields;

@@ -155,10 +155,10 @@ impl<F> Connections<F>
 where
     F: Fn(Request, PeerCred, &EventSender) -> Response + Send + Sync + 'static,
 {
-    pub(in crate::transport) fn new(config: &ServerConfig, handler: F) -> Arc<Self> {
+    pub(super) fn new(server: &Server, config: &ServerConfig, handler: F) -> Arc<Self> {
         Arc::new(Self {
-            shutdown: Arc::default(),
-            sessions: Arc::default(),
+            shutdown: server.shutdown.clone(),
+            sessions: server.sessions.clone(),
             control: Arc::default(),
             active: Arc::default(),
             max_clients: config.max_concurrent_clients.max(1),

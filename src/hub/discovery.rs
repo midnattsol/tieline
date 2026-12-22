@@ -1,5 +1,53 @@
 use super::*;
 
+// Compare the socket currently reached by a path, without changing the path
+// used to connect or look up a token. Resolve aliases again on every refresh.
+#[derive(PartialEq, Eq, Hash)]
+enum Target {
+    #[cfg(unix)]
+    Socket(u64, u64),
+    Path(PathBuf),
+}
+
+fn target(path: &Path) -> Target {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        if let Ok(meta) = path.metadata()
+            && meta.file_type().is_socket()
+        {
+            return Target::Socket(meta.dev(), meta.ino());
+        }
+    }
+    Target::Path(path.to_owned())
+}
+
+// An anonymous discovery can yield to a pin. Never collapse distinct
+// explicit names or discard a path-specific credential in favor of another.
+fn same_route(
+    current: &ServiceEndpoint,
+    pinned: bool,
+    candidate: &ServiceEndpoint,
+    candidate_pinned: bool,
+    tokens: &HashMap<PathBuf, String>,
+) -> bool {
+    if current.socket_path == candidate.socket_path {
+        return true;
+    }
+    if pinned && candidate_pinned && current.tool != candidate.tool {
+        return false;
+    }
+    match (
+        tokens.get(&current.socket_path),
+        tokens.get(&candidate.socket_path),
+    ) {
+        (None, None) => true,
+        (None, Some(_)) => !pinned && candidate_pinned,
+        (Some(_), None) => pinned && !candidate_pinned,
+        (Some(a), Some(b)) => crate::protocol::constant_time_eq(a.as_bytes(), b.as_bytes()),
+    }
+}
+
 impl Hub {
     /// Scans the configured discovery directory (or `$XDG_RUNTIME_DIR/tieline` by default) plus any
     /// sockets registered via `register_socket`, queries `"describe"` on each live service, and
@@ -37,18 +85,17 @@ impl Hub {
     }
 
     /// Registers and pins a single known socket path directly (e.g. `$EDDA_SOCKET`) so subsequent
-    /// `refresh()` calls preserve it.
+    /// `refresh()` calls preserve it. A pin takes precedence over discovery
+    /// of the same Unix socket, including via a symlink.
     pub fn register_socket(&self, tool: impl Into<String>, socket_path: PathBuf) -> bool {
         let tool = tool.into();
         {
             let mut pinned = self.pinned.write().unwrap_or_else(PoisonError::into_inner);
-            if let Some((name, _)) = pinned.iter_mut().find(|(_, p)| p == &socket_path) {
-                name.clone_from(&tool);
-            } else {
-                pinned.push((tool.clone(), socket_path.clone()));
-            }
+            // The most recent equivalent pin wins both here and on refresh.
+            pinned.retain(|(_, path)| *path != socket_path);
+            pinned.push((tool.clone(), socket_path.clone()));
         }
-        let endpoint = ServiceEndpoint {
+        let mut endpoint = ServiceEndpoint {
             tool,
             pid: None,
             socket_path,
@@ -60,19 +107,37 @@ impl Hub {
             .unwrap_or_else(PoisonError::into_inner);
         // A re-registration replaces the old binding even if describe failed.
         // Keep the pin for refresh, but never retain a stale manifest or stream.
-        if !self
-            .pinned
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
+        let pinned = self.pinned.read().unwrap_or_else(PoisonError::into_inner);
+        if !pinned
             .iter()
             .any(|(tool, path)| *path == endpoint.socket_path && *tool == endpoint.tool)
         {
             return false;
         }
+        let key = target(&endpoint.socket_path);
+        let tokens = self
+            .socket_tokens
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         let mut pool = self.pool();
         pool.idle.remove(&endpoint.socket_path);
         pool.revision = pool.revision.wrapping_add(1);
-        services.retain(|s| s.endpoint.socket_path != endpoint.socket_path);
+        services.retain(|s| {
+            let path = &s.endpoint.socket_path;
+            if *path == endpoint.socket_path {
+                return false;
+            }
+            if target(path) != key {
+                return true;
+            }
+            let explicit = pinned.iter().any(|(_, p)| p == path);
+            if !same_route(&s.endpoint, explicit, &endpoint, true, &tokens) {
+                return true;
+            }
+            endpoint.pid = s.endpoint.pid;
+            pool.idle.remove(path);
+            false
+        });
         let registered = manifest.is_some();
         if let Some(manifest) = manifest {
             let id = endpoint.tool.clone();
@@ -86,27 +151,54 @@ impl Hub {
         registered
     }
 
-    fn load_endpoints(&self, mut endpoints: Vec<ServiceEndpoint>) -> usize {
-        let revision = self.pool().revision;
+    fn routes(&self, discovered: Vec<ServiceEndpoint>) -> Vec<ServiceEndpoint> {
         let pinned = self
             .pinned
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        for (tool, path) in pinned {
-            if let Some(endpoint) = endpoints.iter_mut().find(|e| e.socket_path == path) {
-                endpoint.tool = tool;
+        let tokens = self
+            .socket_tokens
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        let pins = pinned
+            .into_iter()
+            .map(|(tool, socket_path)| ServiceEndpoint {
+                tool,
+                socket_path,
+                pid: None,
+            });
+        let mut groups = HashMap::<Target, Vec<usize>>::new();
+        let mut routes: Vec<(ServiceEndpoint, bool)> = Vec::new();
+        // Choose explicit paths first. Several discovered names can then
+        // resolve to the same pin without replacing each other.
+        for (endpoint, explicit) in pins
+            .map(|e| (e, true))
+            .chain(discovered.into_iter().map(|e| (e, false)))
+        {
+            let group = groups.entry(target(&endpoint.socket_path)).or_default();
+            if let Some(&i) = group
+                .iter()
+                .filter(|&&i| same_route(&routes[i].0, routes[i].1, &endpoint, explicit, &tokens))
+                .min_by_key(|&&i| routes[i].0.socket_path != endpoint.socket_path)
+            {
+                if explicit {
+                    routes[i].0 = endpoint;
+                } else if endpoint.pid.is_some() {
+                    routes[i].0.pid = endpoint.pid;
+                }
             } else {
-                endpoints.push(ServiceEndpoint {
-                    tool,
-                    pid: None,
-                    socket_path: path,
-                });
+                group.push(routes.len());
+                routes.push((endpoint, explicit));
             }
         }
+        routes.into_iter().map(|(endpoint, _)| endpoint).collect()
+    }
 
+    fn load_endpoints(&self, endpoints: Vec<ServiceEndpoint>) -> usize {
+        let revision = self.pool().revision;
         let mut next_services = Vec::new();
-        for endpoint in endpoints {
+        for endpoint in self.routes(endpoints) {
             if let Some(manifest) = self.fetch_manifest(&endpoint) {
                 let id = endpoint.tool.clone();
                 next_services.push(HubService {

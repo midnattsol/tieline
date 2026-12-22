@@ -86,7 +86,9 @@ impl Conversation {
 
     pub(super) fn metrics(&self, who: &Identity, req: &Request, limit: usize) -> ResultData {
         let mut v = self.trace.query(who, req, self.frame_budget)?;
+        let (sender_messages, sender_limit) = self.sender_quota(who, limit);
         v["capacity"] = json!({"per_collection":limit,"messages":self.active_messages(),
+            "sender_messages":sender_messages,"sender_limit":sender_limit,
             "archived_messages":self.archived.len(),"archived_text_bytes":self.archived_text_bytes,
             "archive_text_limit":ARCHIVE_TEXT_LIMIT,
             "answers_reserved":self.unanswered,"tasks":self.tasks.len(),"offers":self.offers.len(),

@@ -56,6 +56,11 @@ stream raises an error. Reopen using the saved cursor and epoch. Check
 `ProtocolError.code` for rejected requests. When `reason` is `stream_reset`,
 `cursor_expired` or `cursor_future`, reconcile pending work from a new snapshot.
 
+For a `busy` message send, `ProtocolError.reason` distinguishes `sender_quota`
+from `session_capacity` on servers running 0.5.1 or later. Compare
+`data.capacity.sender_messages` with `data.capacity.sender_limit` in the
+`metrics` reply. Acknowledged messages count until pruned.
+
 Both clients accept `id`, `cursor`, `timeout_ms`, `deadline_ms` and `max_bytes`
 as Python keywords or a third options object in TypeScript. A supplied
 `id` must match the reply. JavaScript integers must be safe. `timeout_ms`

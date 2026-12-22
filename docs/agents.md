@@ -187,7 +187,11 @@ their saved IDs. A cursor outside the retained window requires another snapshot.
 
 The CLI keeps 512 notifications globally and at most 4096 records per collection
 per session. The normal sender limit is 2048 messages under these defaults.
-Replies can consume reserved slots even at the sender limit.
+Acknowledgements leave messages in the count until pruning. Replies can
+consume reserved slots even at the sender limit. Inspect `sender_messages`
+and `sender_limit` in `metrics.data.capacity` for the authenticated sender.
+See [message quotas](operations.md#message-quotas) for the two `busy` reasons.
+
 The single writer syncs each transaction to `updates.wal` before acknowledging it.
 Recovery loads `state.json` and replays completed transactions. Startup compacts
 the store. During operation a background worker checkpoints synced journal

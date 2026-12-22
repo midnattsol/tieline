@@ -95,6 +95,14 @@ A Hub MAY bind a default bearer token to a specific `socket_path`:
 3. Socket tokens MUST be applied to `call*`, `describe` manifest fetches, and `subscribe` requests targeting that socket.
 4. Debug representations and logs MUST NOT expose stored socket tokens.
 
+On Unix the Rust Hub matches live socket targets by device and inode.
+An uncredentialed discovery yields to a pin for the same socket. Pins
+with the same tool name and matching credentials share the most recently
+registered path. Different explicit names or credentials remain separate.
+The Hub reads the token only from the selected path. Refresh the catalog
+after a symlink changes or when updating credentials on aliases. When
+socket identity is unavailable the Hub matches exact paths only.
+
 ### 12.3 Concurrency & Async Runtime Integration
 
 Because local IPC round-trips complete in sub-millisecond time, `tieline/1` clients can be purely synchronous. Applications using async runtimes (e.g., Tokio) or UI event loops SHOULD offload blocking `Hub::call*` operations to blocking worker threads and run long-lived `Session::read_event` loops on dedicated OS threads forwarding events over channels.

@@ -1,5 +1,9 @@
 use super::*;
 use serde_json::Value;
+
+#[path = "quotas.rs"]
+mod quotas;
+
 fn agent_server(d: &Temp, limit: usize) -> Server {
     agents::bind(ServerConfig::new(d.socket()), 100, limit, |t, _| {
         Some(agents::Identity {
@@ -102,6 +106,7 @@ fn answers_possible_after_pruning_old_conversations() {
     assert_eq!(full["archived"], 0);
     let capacity = &value(&d, "a", "metrics", json!({}))["capacity"];
     assert_eq!(capacity["messages"], 2);
+    assert_eq!(capacity["sender_messages"], 1);
     assert_eq!(capacity["archived_messages"], 2);
     assert_eq!(capacity["archived_text_bytes"], 6);
     assert_eq!(value(&d, "b", "agent.get", json!({"id":"q"})), before);
@@ -290,13 +295,9 @@ fn reservations_survive_competing_sends_and_ack_checks_generation() {
         json!({"id":"q","to":"b","text":"old"}),
     );
     let before = value(&d, "b", "agent.get", json!({"id":"q"}))["message"]["generation"].clone();
-    assert_eq!(
-        action(&d, "c", "agent.ping", json!({"id":"x","to":"b"}))
-            .error
-            .unwrap()
-            .code,
-        ErrorCode::Busy
-    );
+    let blocked = action(&d, "c", "agent.ping", json!({"id":"x","to":"b"}));
+    assert_eq!(blocked.error_reason(), Some("session_capacity"));
+    assert_eq!(blocked.error.unwrap().code, ErrorCode::Busy);
     let metrics = value(&d, "a", "metrics", json!({"sizes":true}));
     assert_eq!(metrics["capacity"]["answers_reserved"], 1);
     assert!(metrics["session_json_bytes"].as_u64().unwrap() > 0);

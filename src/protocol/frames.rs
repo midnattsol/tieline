@@ -214,12 +214,18 @@ impl Response {
 
     #[cfg(any(unix, windows, feature = "agents"))]
     pub(crate) fn resume_error(message: &str, reason: &str) -> Self {
-        let mut response = Self::err(ErrorCode::InvalidRequest, message);
-        response.data = Some(serde_json::json!({"reason":reason}));
-        response
+        Self::err(ErrorCode::InvalidRequest, message).with_reason(reason)
+    }
+
+    #[cfg(any(unix, windows, feature = "agents"))]
+    pub(crate) fn with_reason(mut self, reason: &str) -> Self {
+        self.data = Some(serde_json::json!({"reason":reason}));
+        self
     }
 
     /// Structured reason for an error, when the peer supplies one.
+    /// For a rejected message send, `sender_quota` and `session_capacity`
+    /// distinguish the two message limits reported by `metrics`.
     pub fn error_reason(&self) -> Option<&str> {
         if self.ok {
             return None;

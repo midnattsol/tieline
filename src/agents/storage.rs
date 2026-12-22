@@ -15,15 +15,38 @@ pub(super) struct Store {
     _lock: File,
 }
 
-fn create(path: &Path, exclusive: bool) -> io::Result<File> {
+impl Runtime {
+    // Keep recovery and the proposed retention window in memory until the
+    // transport is bound. In particular, do not reset the journal here.
+    pub(super) fn restore_store(&mut self, directory: &Path) -> io::Result<()> {
+        let store = Store::open(directory)?;
+        if let Some(mut state) = store.load()? {
+            let excess = state.events.len().saturating_sub(self.history);
+            state.events.drain(..excess);
+            for session in state.sessions.values_mut() {
+                session.restore_counts()?;
+            }
+            self.bus.restore(&state.epoch, state.head, &state.events);
+            *self.state.get_mut().unwrap() = state;
+        }
+        self.store = Some(store);
+        Ok(())
+    }
+}
+
+fn write_options() -> OpenOptions {
     let mut options = OpenOptions::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
+    options.write(true);
     options
-        .write(true)
+}
+
+fn create(path: &Path, exclusive: bool) -> io::Result<File> {
+    write_options()
         .create(true)
         .create_new(exclusive)
         .truncate(false)
@@ -111,19 +134,30 @@ impl Store {
         }))
     }
 
-    pub(super) fn save(&self, state: &mut State) -> io::Result<()> {
+    pub(super) fn save(
+        &self,
+        state: &mut State,
+        before_publish: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
         self.writer.finish()?;
         // Bootstrap legacy stores before requiring the journal on every open.
+        if !state.journal_required && !self.directory.join("state.json").try_exists()? {
+            checkpoint::snapshot(&self.directory, state)?;
+        }
+        // Check the journal can be opened for writing before publishing a
+        // shorter window. Never recreate a required journal on recovery.
+        let journal = write_options()
+            .create(!state.journal_required)
+            .open(self.directory.join("updates.wal"))?;
         if !state.journal_required {
-            if !self.directory.join("state.json").try_exists()? {
-                checkpoint::snapshot(&self.directory, state)?;
-            }
-            create(&self.directory.join("updates.wal"), false)?.sync_all()?;
+            journal.sync_all()?;
             checkpoint::sync_directory(&self.directory)?;
             state.journal_required = true;
         }
-        checkpoint::snapshot(&self.directory, state)?;
-        self.writer.reset(&self.directory, state.transaction)?;
+        // A failed snapshot preparation must leave the previous writer's
+        // recovery record intact. Keep the listener paused through the reset.
+        checkpoint::snapshot_with(&self.directory, state, before_publish)?;
+        self.writer.reset(journal, state.transaction)?;
         for session in state.sessions.values_mut() {
             session.mark_saved();
         }

@@ -236,6 +236,12 @@ or select the closest workspace with `select_for_workspace`. Pin only paths
 controlled by your application. Fetch summaries and schemas via `describe`
 when needed and treat all service metadata as untrusted input.
 
+On Unix, a pinned symlink and its discovered socket can share one route.
+The Hub uses the pinned path and checks the target again on `refresh()`.
+Call it after switching a symlink. Distinct servers or conflicting
+[socket tokens](docs/tieline-1-reference.md#122-per-socket-bearer-tokens)
+remain separate.
+
 ### Resumable subscriptions and agent coordination
 
 Attach `EventBus::with_history(512)` to retain the last 512 events in memory.

@@ -21,6 +21,7 @@ pub(super) fn sync_directory(dir: &Path) -> io::Result<()> {
 fn replace(
     dir: &Path,
     name: &str,
+    before_publish: impl FnOnce() -> io::Result<()>,
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<()> {
     let temp = dir.join(format!("{name}.tmp"));
@@ -34,12 +35,23 @@ fn replace(
         write(&mut file)?;
         file.sync_all()?;
     }
-    fs::rename(temp, dir.join(name))?;
+    if let Err(e) = before_publish().and_then(|()| fs::rename(&temp, dir.join(name))) {
+        let _ = fs::remove_file(temp);
+        return Err(e);
+    }
     sync_directory(dir)
 }
 
 pub(super) fn snapshot(dir: &Path, state: &impl Serialize) -> io::Result<()> {
-    replace(dir, "state.json", |file| {
+    snapshot_with(dir, state, || Ok(()))
+}
+
+pub(super) fn snapshot_with(
+    dir: &Path,
+    state: &impl Serialize,
+    before_publish: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    replace(dir, "state.json", before_publish, |file| {
         let mut writer = BufWriter::new(file);
         serde_json::to_writer(&mut writer, state).map_err(io::Error::other)?;
         writer.flush()
@@ -90,8 +102,7 @@ impl Writer {
         Ok(())
     }
 
-    pub(super) fn reset(&self, dir: &Path, transaction: u64) -> io::Result<()> {
-        let file = create(&dir.join("updates.wal"), false)?;
+    pub(super) fn reset(&self, file: File, transaction: u64) -> io::Result<()> {
         file.set_len(0)?;
         file.sync_all()?;
         *self.shared.journal.lock().unwrap() = Journal {
@@ -194,14 +205,19 @@ impl Shared {
             let remaining = journal.bytes - prefix.bytes;
             // After a crash either journal works with the new snapshot. Never
             // discard transactions accepted while the snapshot was being built.
-            replace(dir, "updates.wal", |target| {
-                let mut source = File::open(dir.join("updates.wal"))?;
-                source.seek(SeekFrom::Start(prefix.bytes))?;
-                if io::copy(&mut source, target)? != remaining {
-                    return Err(corrupt());
-                }
-                Ok(())
-            })?;
+            replace(
+                dir,
+                "updates.wal",
+                || Ok(()),
+                |target| {
+                    let mut source = File::open(dir.join("updates.wal"))?;
+                    source.seek(SeekFrom::Start(prefix.bytes))?;
+                    if io::copy(&mut source, target)? != remaining {
+                        return Err(corrupt());
+                    }
+                    Ok(())
+                },
+            )?;
             journal.bytes = remaining;
             journal.compacted = prefix.transaction;
             journal.requested -= prefix.bytes;

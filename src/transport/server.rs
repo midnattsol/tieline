@@ -168,94 +168,136 @@ impl Server {
 
     /// Binds a local `tieline` server whose handler receives an [`EventSender`] for push streaming
     /// and cooperative cancellation.
-    #[cfg(unix)]
     pub fn bind_streaming<F>(config: ServerConfig, handler: F) -> Result<Self, TransportError>
+    where
+        F: Fn(Request, PeerCred, &EventSender) -> Response + Send + Sync + 'static,
+    {
+        Self::bind_initialized(config, |_| Ok(handler))
+    }
+
+    // Reserve the endpoint and start the listener thread before committing any
+    // durable state. The accept loop (including built-in subscribe) receives
+    // its handler only after initialization succeeds. If initialization fails,
+    // dropping the sender here releases the thread before Server::drop joins it.
+    #[cfg(any(unix, windows))]
+    pub(super) fn launch<F>(
+        &mut self,
+        config: &ServerConfig,
+        init: impl FnOnce(&Self) -> Result<F, TransportError>,
+        name: &str,
+        accept: impl FnOnce(Arc<Connections<F>>) + Send + 'static,
+    ) -> Result<(), TransportError>
+    where
+        F: Fn(Request, PeerCred, &EventSender) -> Response + Send + Sync + 'static,
+    {
+        let (ready, wait) = std::sync::mpsc::channel();
+        self.listener = Some(
+            std::thread::Builder::new()
+                .name(name.into())
+                .spawn(move || {
+                    if let Ok(clients) = wait.recv() {
+                        accept(clients);
+                    }
+                })?,
+        );
+        let handler = init(self)?;
+        ready
+            .send(Connections::new(self, config, handler))
+            .map_err(|_| io::Error::other("listener exited during initialization"))?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn bind_initialized<F>(
+        config: ServerConfig,
+        init: impl FnOnce(&Self) -> Result<F, TransportError>,
+    ) -> Result<Self, TransportError>
     where
         F: Fn(Request, PeerCred, &EventSender) -> Response + Send + Sync + 'static,
     {
         let (listener, endpoint) = endpoint::Endpoint::bind(&config)?;
         let (stop, wake) = UnixStream::pair()?;
-
-        let clients = Connections::new(&config, handler);
-        let shutdown = clients.shutdown.clone();
-        let sessions = clients.sessions.clone();
-        let listener = thread::Builder::new()
-            .name("tieline-accept".to_owned())
-            .spawn(move || {
-                // Wait for either an incoming connection or an explicit stop signal.
-                while !clients.shutdown.load(Ordering::Acquire) {
-                    match endpoint::wait(&listener, &wake) {
-                        Ok(false) => break,
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(_) => break,
-                        Ok(true) => {}
-                    }
-                    let incoming = listener.accept().map(|(s, _)| s);
-                    if clients.shutdown.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let mut stream = match incoming {
-                        Ok(s) => s,
-                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(err) => {
-                            if clients.shutdown.load(Ordering::Acquire) {
-                                break;
-                            }
-                            // Resource exhaustion makes accept fail immediately until
-                            // another connection closes. Avoid spinning a CPU meanwhile.
-                            if matches!(
-                                err.raw_os_error(),
-                                Some(libc::EMFILE | libc::ENFILE | libc::ENOMEM | libc::ENOBUFS)
-                            ) {
-                                thread::sleep(Duration::from_millis(25));
-                            }
-                            continue;
-                        }
-                    };
-                    if clients.shutdown.load(Ordering::Acquire) {
-                        break;
-                    }
-                    if stream.set_nonblocking(false).is_err() {
-                        continue;
-                    }
-                    let peer = match verify_peer_credentials(&stream) {
-                        Ok(p) => p,
-                        Err(e) => {
-                            let _ = write_frame(
-                                &mut stream,
-                                &Response::err(ErrorCode::Denied, e.to_string()),
-                            );
-                            continue;
-                        }
-                    };
-                    clients.accept(stream, peer);
-                }
-            })?;
-
-        Ok(Self {
-            socket_path: config.socket_path,
+        let mut server = Self {
+            socket_path: config.socket_path.clone(),
             _endpoint: endpoint,
             stop,
-            sessions,
-            listener: Some(listener),
-            shutdown,
+            sessions: Arc::default(),
+            listener: None,
+            shutdown: Arc::default(),
             managed_bus: false,
-            event_bus: config.event_bus,
-        })
+            event_bus: config.event_bus.clone(),
+        };
+        server.launch(&config, init, "tieline-accept", move |clients| {
+            // Wait for either an incoming connection or an explicit stop signal.
+            while !clients.shutdown.load(Ordering::Acquire) {
+                match endpoint::wait(&listener, &wake) {
+                    Ok(false) => break,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                    Ok(true) => {}
+                }
+                let incoming = listener.accept().map(|(s, _)| s);
+                if clients.shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+                let mut stream = match incoming {
+                    Ok(s) => s,
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) => {
+                        if clients.shutdown.load(Ordering::Acquire) {
+                            break;
+                        }
+                        // Resource exhaustion makes accept fail immediately until
+                        // another connection closes. Avoid spinning a CPU meanwhile.
+                        if matches!(
+                            err.raw_os_error(),
+                            Some(libc::EMFILE | libc::ENFILE | libc::ENOMEM | libc::ENOBUFS)
+                        ) {
+                            thread::sleep(Duration::from_millis(25));
+                        }
+                        continue;
+                    }
+                };
+                if clients.shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+                if stream.set_nonblocking(false).is_err() {
+                    continue;
+                }
+                let peer = match verify_peer_credentials(&stream) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let _ = write_frame(
+                            &mut stream,
+                            &Response::err(ErrorCode::Denied, e.to_string()),
+                        );
+                        continue;
+                    }
+                };
+                clients.accept(stream, peer);
+            }
+        })?;
+        server._endpoint.started();
+        Ok(server)
     }
 
-    /// Binds a Windows Named Pipe `tieline` server with streaming and cancellation support.
     #[cfg(windows)]
-    pub fn bind_streaming<F>(config: ServerConfig, handler: F) -> Result<Self, TransportError>
+    pub(crate) fn bind_initialized<F>(
+        config: ServerConfig,
+        init: impl FnOnce(&Self) -> Result<F, TransportError>,
+    ) -> Result<Self, TransportError>
     where
         F: Fn(Request, PeerCred, &EventSender) -> Response + Send + Sync + 'static,
     {
-        super::windows::bind_named_pipe(config, handler)
+        super::windows::bind_named_pipe(config, init)
     }
 
     /// Unsupported on platforms without Unix sockets or Windows Named Pipes.
     #[cfg(not(any(unix, windows)))]
-    pub fn bind_streaming<F>(_config: ServerConfig, _handler: F) -> Result<Self, TransportError>
+    pub(crate) fn bind_initialized<F>(
+        _config: ServerConfig,
+        _init: impl FnOnce(&Self) -> Result<F, TransportError>,
+    ) -> Result<Self, TransportError>
     where
         F: Fn(Request, PeerCred, &EventSender) -> Response + Send + Sync + 'static,
     {
@@ -325,4 +367,30 @@ mod cancellation;
 #[cfg(any(unix, windows))]
 pub(super) mod session;
 #[cfg(any(unix, windows))]
-pub(super) use session::Connections;
+use session::Connections;
+
+#[cfg(all(unix, test))]
+#[test]
+fn subscriptions_wait_for_initialization() {
+    use std::io::{BufRead, Read};
+    let path = std::env::temp_dir().join(format!("tl-init-{}.sock", std::process::id()));
+    let config = ServerConfig::new(path).with_event_bus(EventBus::new());
+    let mut pending = None;
+    let _server = Server::bind_initialized(config, |server| {
+        let mut client = UnixStream::connect(server.socket_path())?;
+        client.set_read_timeout(Some(Duration::from_millis(40)))?;
+        client.write_all(b"{\"op\":\"subscribe\",\"params\":{\"topics\":[\"item\"]}}\n")?;
+        assert!(matches!(client.read(&mut [0]), Err(e)
+            if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)));
+        pending = Some(client);
+        Ok(|_, _, _: &EventSender| Response::ok(serde_json::json!({})))
+    })
+    .unwrap();
+    let client = pending.unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut reply = String::new();
+    BufReader::new(client).read_line(&mut reply).unwrap();
+    assert!(serde_json::from_str::<Response>(&reply).unwrap().ok);
+}

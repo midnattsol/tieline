@@ -191,7 +191,7 @@ pub fn bind_authorized(
     limit: usize,
     auth: impl Authorizer,
 ) -> Result<Server, TransportError> {
-    Runtime::new(history, limit).serve(config, auth, true)
+    Runtime::new(history, limit).serve(config, auth, true, None)
 }
 
 /// Binds a dedicated coordination service with its own authenticated replay bus.
@@ -209,13 +209,14 @@ pub fn bind<F>(
 where
     F: Fn(Option<&str>, PeerCred) -> Option<Identity> + Send + Sync + 'static,
 {
-    let runtime = Runtime::new(history, limit);
-    runtime.serve(config, resolve, false)
+    Runtime::new(history, limit).serve(config, resolve, false, None)
 }
 
 /// Opens or creates a private checkpoint directory and restores agent state,
 /// deduplication records and the bounded notification tail before accepting clients.
 /// Use one directory per service and keep the history capacity positive.
+/// A failed configuration check or bind preserves the previous replay window.
+/// A successful start with a smaller history permanently trims older events.
 #[cfg(feature = "persistence")]
 pub fn bind_persistent<F>(
     config: ServerConfig,
@@ -227,7 +228,7 @@ pub fn bind_persistent<F>(
 where
     F: Fn(Option<&str>, PeerCred) -> Option<Identity> + Send + Sync + 'static,
 {
-    durable_runtime(history, limit, directory)?.serve(config, resolve, false)
+    Runtime::new(history, limit).serve(config, resolve, false, Some(directory.as_ref()))
 }
 
 /// Bind a durable service that revalidates both wait and agent.wake replies.
@@ -239,36 +240,7 @@ pub fn bind_persistent_authorized(
     directory: impl AsRef<std::path::Path>,
     resolve: impl Authorizer,
 ) -> Result<Server, TransportError> {
-    durable_runtime(history, limit, directory)?.serve(config, resolve, true)
-}
-
-#[cfg(feature = "persistence")]
-fn durable_runtime(
-    history: usize,
-    limit: usize,
-    directory: impl AsRef<std::path::Path>,
-) -> Result<Runtime, TransportError> {
-    if history == 0 {
-        return Err(std::io::Error::other("persistent service needs history").into());
-    }
-    let store = storage::Store::open(directory.as_ref())?;
-    let mut runtime = Runtime::new(history, limit);
-    let state = runtime.state.get_mut().unwrap();
-    if let Some(mut loaded) = store.load()? {
-        while loaded.events.len() > history {
-            loaded.events.pop_front();
-        }
-        runtime
-            .bus
-            .restore(&loaded.epoch, loaded.head, &loaded.events);
-        for session in loaded.sessions.values_mut() {
-            session.restore_counts()?;
-        }
-        *state = loaded;
-    }
-    store.save(state)?;
-    runtime.store = Some(store);
-    Ok(runtime)
+    Runtime::new(history, limit).serve(config, resolve, true, Some(directory.as_ref()))
 }
 
 #[derive(Serialize, Deserialize)]

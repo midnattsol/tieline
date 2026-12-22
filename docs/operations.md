@@ -220,6 +220,23 @@ of up to 256 samples per session. Check `lock_wait_us`, `wal_bytes`, `sync_us`,
 The last group measures commits requesting a checkpoint. The asynchronous
 worker may still be running after the reply.
 
+### Message quotas
+
+For a `busy` reply to a message send, check `Response::error_reason()`
+in Rust, `ProtocolError.reason` in the SDKs or `data.reason` on the wire.
+The `metrics` operation reports the following values in `data.capacity`.
+
+| Reason | What to check |
+| --- | --- |
+| `sender_quota` | `sender_messages` counts the caller's active messages, including acknowledged ones. The normal `sender_limit` is half of `per_collection` rounded up, with a minimum of 8. |
+| `session_capacity` | Check `messages` and `answers_reserved` against `per_collection`. A question needs two free slots. The session check takes precedence when both limits apply. |
+
+With the defaults, a sender with 2048 acknowledged messages and zero
+pending can reach its limit while the session has used only 2048 of 4096
+slots. An answer can still use its reserved slot and take the sender above
+the normal limit. [Pruning](#retention) eligible records frees space.
+Archived messages no longer count toward either active limit.
+
 ## Reproduce the checks
 
 ```sh

@@ -1,7 +1,23 @@
-# Upgrading a Tieline host to 0.5.0
+# Upgrading a Tieline host to 0.5.1
 
-These notes cover the upgrade from 0.4.1 to 0.5.0. The wire protocol is
-still `tieline/1`. Update the service and its clients together where possible.
+The wire protocol remains `tieline/1`. Version 0.5.1 uses the same store
+format as 0.5.0. Hosts upgrading from 0.4.1 should also review the 0.5.0
+behavior changes below.
+
+## Changes since 0.5.0
+
+- A rejected frame configuration or failed socket or pipe bind leaves
+  the checkpoint, journal and retained replay window intact. A successful
+  start with a smaller `history` still discards older notifications.
+  Upgrading cannot recover discarded events. For `cursor_expired`, take
+  a fresh `agent.snapshot`, reconcile `agent.pending` and resume from
+  the snapshot's epoch and cursor. Process overlapping events idempotently.
+- On Unix, a pinned socket alias and its discovered target now resolve as
+  one route when their credentials are compatible. Call `refresh()` after
+  switching an alias. Distinct servers still require an unambiguous ID.
+- `metrics.data.capacity` now reports `sender_messages` and `sender_limit`.
+  Message sends rejected with `busy` distinguish `sender_quota` from
+  `session_capacity`. See [quota diagnostics](operations.md#message-quotas).
 
 ## Before starting the new coordinator
 
@@ -28,7 +44,7 @@ still `tieline/1`. Update the service and its clients together where possible.
    Save the epoch with each processed cursor. A restart of an in-memory
    coordinator creates a new epoch.
 
-## Behavior to check
+## Behavior to check when upgrading from 0.4.1
 
 | Area | Host action |
 | --- | --- |

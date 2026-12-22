@@ -57,13 +57,9 @@ impl Runtime {
         config: ServerConfig,
         resolve: impl Authorizer,
         recheck_wait: bool,
+        _directory: Option<&std::path::Path>,
     ) -> Result<Server, TransportError> {
-        let resolve = Arc::new(resolve);
-        self.authorize_inbox(resolve.clone());
         let max_line = config.max_line_bytes.max(1024);
-        self.frame_bytes = max_line;
-        let runtime = Arc::new(self);
-        let config = config.with_event_bus(runtime.bus.clone());
         if max_line < MIN_FRAME {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -71,14 +67,67 @@ impl Runtime {
             )
             .into());
         }
-        let catalog = manifest::Catalog::new(config.capabilities(), runtime.history > 0, max_line)?;
-        let timer = runtime.start_timer()?;
-        let owner = runtime.clone();
-        #[cfg(all(unix, feature = "persistence"))]
-        if let Some(store) = &owner.store {
-            store.recover_socket(&config.socket_path)?;
+        self.frame_bytes = max_line;
+        let config = config.with_event_bus(self.bus.clone());
+        let catalog = manifest::Catalog::new(config.capabilities(), self.history > 0, max_line)?;
+        #[cfg(feature = "persistence")]
+        if let Some(directory) = _directory {
+            if self.history == 0 {
+                return Err(std::io::Error::other("persistent service needs history").into());
+            }
+            // Only a prior writer can have recorded an orphan. Acquire its lock
+            // before recovery. Defer creating a new store until bind succeeds.
+            if directory.join("writer.lock").try_exists()? {
+                self.restore_store(directory)?;
+                #[cfg(unix)]
+                self.store
+                    .as_ref()
+                    .unwrap()
+                    .recover_socket(&config.socket_path)?;
+            }
         }
-        let mut server = Server::bind_streaming(config, move |mut req, peer, sender| {
+        let resolve = Arc::new(resolve);
+        self.authorize_inbox(resolve.clone());
+        let mut server = Server::bind_initialized(config, |_bound| {
+            #[cfg(feature = "persistence")]
+            if let Some(directory) = _directory
+                && self.store.is_none()
+            {
+                self.restore_store(directory)?;
+            }
+            let runtime = Arc::new(self);
+            let timer = runtime.start_timer()?;
+            #[cfg(feature = "persistence")]
+            if let Some(store) = &runtime.store {
+                store.save(&mut runtime.state.lock().unwrap(), || {
+                    #[cfg(unix)]
+                    store.remember_socket(_bound.socket_path(), _bound.endpoint_identity())?;
+                    Ok(())
+                })?;
+            }
+            runtime.activate_timer(&timer);
+            Ok(Self::handler(
+                runtime,
+                timer,
+                catalog,
+                resolve,
+                recheck_wait,
+            ))
+        })?;
+        // Only committed notifications may advance this service's replay sequence.
+        server.managed_bus = true;
+        Ok(server)
+    }
+
+    fn handler(
+        runtime: Arc<Self>,
+        timer: registry::Timer,
+        catalog: manifest::Catalog,
+        resolve: Arc<impl Authorizer>,
+        recheck_wait: bool,
+    ) -> impl Fn(Request, PeerCred, &crate::EventSender) -> Response {
+        let max_line = runtime.frame_bytes;
+        move |mut req, peer, sender| {
             let _timer = &timer;
             if req.op == "hello" {
                 return runtime.hello(&req.params, max_line);
@@ -137,15 +186,7 @@ impl Runtime {
                 runtime.dispatch(&who, req, op)
             };
             projected_response(result, projection, read)
-        })?;
-        // Only committed notifications may advance this service's replay sequence.
-        server.managed_bus = true;
-        #[cfg(all(unix, feature = "persistence"))]
-        if let Some(store) = &owner.store {
-            store.remember_socket(server.socket_path(), server.endpoint_identity())?;
         }
-        owner.wake_timer();
-        Ok(server)
     }
 }
 

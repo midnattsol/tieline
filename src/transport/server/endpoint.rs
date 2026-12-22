@@ -8,6 +8,17 @@ pub(super) struct Endpoint {
     path: PathBuf,
     identity: (u64, u64),
     alias: Option<(PathBuf, (u64, u64))>,
+    previous_alias: Option<PathBuf>,
+}
+
+fn replace_symlink(target: &Path, alias: &Path) -> io::Result<()> {
+    let tmp = alias.with_file_name(format!(".tieline-{}.tmp", crate::new_generation()));
+    symlink(target, &tmp)?;
+    if let Err(e) = fs::rename(&tmp, alias) {
+        let _ = fs::remove_file(tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 fn identity(path: &Path) -> io::Result<(u64, u64)> {
@@ -67,6 +78,7 @@ impl Endpoint {
             identity: identity(&path)?,
             path,
             alias: None,
+            previous_alias: None,
         };
         let result = endpoint.configure(config);
         drop(guard);
@@ -78,6 +90,10 @@ impl Endpoint {
     #[cfg(feature = "persistence")]
     pub(super) fn owned_identity(&self) -> (u64, u64) {
         self.identity
+    }
+
+    pub(super) fn started(&mut self) {
+        self.previous_alias = None;
     }
 
     fn configure(&mut self, config: &ServerConfig) -> io::Result<()> {
@@ -93,13 +109,8 @@ impl Endpoint {
             let alias = std::path::absolute(alias)?;
             match alias.symlink_metadata() {
                 Ok(m) if m.is_symlink() && m.uid() == unsafe { libc::geteuid() } => {
-                    let tmp =
-                        alias.with_file_name(format!(".tieline-{}.tmp", crate::new_generation()));
-                    symlink(&self.path, &tmp)?;
-                    if let Err(e) = fs::rename(&tmp, &alias) {
-                        let _ = fs::remove_file(tmp);
-                        return Err(e);
-                    }
+                    self.previous_alias = Some(fs::read_link(&alias)?);
+                    replace_symlink(&self.path, &alias)?;
                 }
                 Ok(_) => {
                     return Err(io::Error::new(
@@ -133,7 +144,11 @@ impl Drop for Endpoint {
             && identity(alias).ok() == Some(*id)
             && fs::read_link(alias).ok().as_ref() == Some(&self.path)
         {
-            let _ = fs::remove_file(alias);
+            if let Some(previous) = &self.previous_alias {
+                let _ = replace_symlink(previous, alias);
+            } else {
+                let _ = fs::remove_file(alias);
+            }
         }
     }
 }

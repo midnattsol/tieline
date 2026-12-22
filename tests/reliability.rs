@@ -416,3 +416,10 @@ fn connect_deadline_includes_full_listen_backlog() {
 
 #[path = "reliability/lifecycle.rs"]
 mod lifecycle;
+
+#[path = "reliability/aliases.rs"]
+mod aliases;
+
+#[cfg(feature = "persistence")]
+#[path = "reliability/startup.rs"]
+mod startup;

@@ -50,6 +50,15 @@ impl Conversation {
         )
     }
 
+    pub(super) fn sender_quota(&self, who: &Identity, limit: usize) -> (usize, usize) {
+        let used = self
+            .sender_counts
+            .get(&who.agent)
+            .copied()
+            .unwrap_or_default();
+        (used, limit.div_ceil(2).max(8))
+    }
+
     fn send(
         &mut self,
         who: &Identity,
@@ -72,15 +81,21 @@ impl Conversation {
         let reserved = active.saturating_add(self.unanswered);
         if active >= limit
             || (kind != "answer"
-                && (reserved.saturating_add(usize::from(kind == "question")) >= limit
-                    || self
-                        .sender_counts
-                        .get(&who.agent)
-                        .copied()
-                        .unwrap_or_default()
-                        >= limit.div_ceil(2).max(8)))
+                && reserved.saturating_add(usize::from(kind == "question")) >= limit)
         {
-            return Err(Response::err(ErrorCode::Busy, "message capacity reached"));
+            return Err(
+                Response::err(ErrorCode::Busy, "session message capacity reached")
+                    .with_reason("session_capacity"),
+            );
+        }
+        if kind != "answer" {
+            let (used, quota) = self.sender_quota(who, limit);
+            if used >= quota {
+                return Err(
+                    Response::err(ErrorCode::Busy, "sender message quota reached")
+                        .with_reason("sender_quota"),
+                );
+            }
         }
         if let Some(id) = &msg.reply_to {
             let question = self.messages.get(id).ok_or_else(missing)?;

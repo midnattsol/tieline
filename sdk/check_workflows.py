@@ -329,6 +329,9 @@ def interrupted_checkpoint(root):
         assert alice.call("resource.info", {"ref":"tieline://test/r"})["data"]["bytes"] == 2*1024*1024
         stats = bob.call("metrics")["data"]
         assert stats["capacity"]["answers_reserved"] == 1
+        assert stats["capacity"]["sender_messages"] == 0
+        assert stats["capacity"]["sender_limit"] == 2048
+        assert alice.call("metrics")["data"]["capacity"]["sender_messages"] == 32
         assert stats["writes"] == 64
         assert bob.call("agent.snapshot")["data"]["cursor"] == 32
         bob.call("agent.answer", dict(id="a", to="alice", reply_to="q", text="yes"))
@@ -340,6 +343,8 @@ def interrupted_checkpoint(root):
         stats = alice.call("metrics", {"sizes": True})["data"]
         assert stats["capacity"]["answers_reserved"] == 0
         assert stats["capacity"]["messages"] == 31
+        assert stats["capacity"]["sender_messages"] == 31
+        assert bob.call("metrics")["data"]["capacity"]["sender_messages"] == 0
         assert stats["session_json_bytes"] > 2*1024*1024
         assert bob.call("task.claim", dict(ttl_ms=60000))["data"]["spec"]["id"] == "a"
 
