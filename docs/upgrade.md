@@ -1,10 +1,21 @@
-# Upgrading a Tieline host to 0.5.1
+# Upgrading a Tieline host to 0.5.2
 
-The wire protocol remains `tieline/1`. Version 0.5.1 uses the same store
+The wire protocol remains `tieline/1`. Version 0.5.2 uses the same store
 format as 0.5.0. Hosts upgrading from 0.4.1 should also review the 0.5.0
 behavior changes below.
 
-## Changes since 0.5.0
+## Changes in 0.5.2
+
+The Hub now assigns distinct IDs to sockets that share a tool name and PID.
+It preserves the PID in the endpoint metadata and uses path-derived IDs
+when `tool@pid` would collide. Read the current IDs from `Hub::services()`
+or MCP `hub.list` after refreshing. A bare name with multiple destinations
+still returns an ambiguity error.
+
+Socket recovery still requires the original store's ownership record.
+When switching stores, choose a fresh socket path if an orphan remains.
+
+## Changes in 0.5.1
 
 - A rejected frame configuration or failed socket or pipe bind leaves
   the checkpoint, journal and retained replay window intact. A successful
@@ -48,7 +59,7 @@ behavior changes below.
 
 | Area | Host action |
 | --- | --- |
-| Routing | Resolve ambiguous service names or pin paths. IDs without a PID can change between builds. Refresh when replacing a service. |
+| Routing | Resolve ambiguous service names or pin paths. Path-derived IDs can change between builds. Refresh when replacing a service. |
 | MCP | Use `hub.list` for endpoint data and `describe` on demand. The bridge omits repeated instructions from `hub.list`. Handle `busy` and use distinct active JSON-RPC IDs. |
 | Calls | Send LF-terminated UTF-8. Reconnect after ambiguous errors and check a write's outcome. Configure both client and server for larger frames. |
 | Small frames | Use `describe` helpers or follow `truncated` with the returned cursor. Check `data.more` on ID lists and the corresponding flag per list in `agent.snapshot`. |

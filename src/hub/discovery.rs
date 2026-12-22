@@ -243,24 +243,58 @@ impl Hub {
 }
 
 pub(super) fn disambiguate_ids(services: &mut [HubService]) {
-    let mut counts = HashMap::<String, usize>::new();
-    for s in services.iter() {
-        *counts.entry(s.endpoint.tool.clone()).or_insert(0) += 1;
-    }
-    for s in services.iter_mut() {
-        if counts.get(&s.endpoint.tool).copied().unwrap_or(0) > 1 {
-            s.id = match s.endpoint.pid {
-                Some(pid) => format!("{}@{pid}", s.endpoint.tool),
-                None => {
-                    // Independent of directory order and unrelated services.
-                    use std::hash::{DefaultHasher, Hash, Hasher};
-                    let mut h = DefaultHasher::new();
-                    s.endpoint.socket_path.hash(&mut h);
-                    format!("{}#{}", s.endpoint.tool, h.finish())
-                }
-            };
-        } else {
-            s.id = s.endpoint.tool.clone();
+    use std::collections::HashSet;
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    // One process can bind multiple sockets under the same tool name.
+    // Count how many routes each name and each (name, PID) pair identify.
+    let mut names = HashMap::<_, usize>::new();
+    let mut pids = HashMap::<_, usize>::new();
+    let mut routes = Vec::with_capacity(services.len());
+    for service in services {
+        let endpoint = &service.endpoint;
+        let tool = endpoint.tool.as_str();
+        *names.entry(tool).or_default() += 1;
+        if let Some(pid) = endpoint.pid {
+            *pids.entry((tool, pid)).or_default() += 1;
         }
+        routes.push((endpoint, &mut service.id));
+    }
+
+    // Reserve even ambiguous bare names. Otherwise an exact generated ID
+    // could silently win over the user's requested tool in resolve_at.
+    let mut by_path = Vec::new();
+    for (endpoint, id) in routes {
+        let tool = endpoint.tool.as_str();
+        if names[tool] == 1 {
+            id.clone_from(&endpoint.tool);
+            continue;
+        }
+        if let Some(pid) = endpoint.pid
+            && pids[&(tool, pid)] == 1
+        {
+            *id = format!("{tool}@{pid}");
+            if !names.contains_key(id.as_str()) {
+                continue;
+            }
+        }
+        by_path.push((endpoint, id));
+    }
+
+    // Break path hash ties deterministically without reordering the catalog.
+    by_path.sort_unstable_by_key(|(endpoint, _)| &endpoint.socket_path);
+    let mut taken = HashSet::new();
+    for (endpoint, id) in by_path {
+        let tool = &endpoint.tool;
+        let mut h = DefaultHasher::new();
+        endpoint.socket_path.hash(&mut h);
+        let hash = h.finish();
+        *id = format!("{tool}#{hash}");
+        let mut suffix = 2;
+        while names.contains_key(id.as_str()) || taken.contains(id.as_str()) {
+            *id = format!("{tool}#{hash}.{suffix}");
+            suffix += 1;
+        }
+        taken.insert(id.as_str());
     }
 }

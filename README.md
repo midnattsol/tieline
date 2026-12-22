@@ -231,10 +231,11 @@ let resp = hub.call_with_auth("demo", &Request::new("ping", json!({})), |svc, re
 assert!(resp.ok);
 ```
 
-`Hub::resolve` lists candidates for an ambiguous name. Use an exact routing ID
-or select the closest workspace with `select_for_workspace`. Pin only paths
-controlled by your application. Fetch summaries and schemas via `describe`
-when needed and treat all service metadata as untrusted input.
+`Hub::resolve` lists candidates for an ambiguous name. Use the exact `id`
+from `Hub::services()` or select the closest workspace with `select_for_workspace`.
+When several sockets share a tool and PID, each gets a path-derived ID.
+Pin only paths controlled by your application. Fetch summaries and schemas
+via `describe` when needed and treat all service metadata as untrusted input.
 
 On Unix, a pinned symlink and its discovered socket can share one route.
 The Hub uses the pinned path and checks the target again on `refresh()`.

@@ -3,7 +3,7 @@
 | Field | Value |
 | :--- | :--- |
 | **Protocol Identifier** | `tieline/1` |
-| **Document Status** | Draft Standard (Reference Implementation: `tieline` v0.5.1) |
+| **Document Status** | Draft Standard (Reference Implementation: `tieline` v0.5.2) |
 | **Encoding** | UTF-8 Newline-Delimited JSON (NDJSON) |
 | **Transports** | Unix Domain Sockets (`AF_UNIX`, `SOCK_STREAM`), Windows Named Pipes |
 | **Repository** | `https://github.com/midnattsol/tieline` |
@@ -123,7 +123,7 @@ Tools exposing a discoverable `tieline/1` service SHOULD bind their endpoint usi
 When a Hub discovers multiple live instances of the same `<tool>`:
 
 1. If only one instance of `<tool>` is live, its routing `id` MUST be `<tool>`.
-2. With multiple instances use `<tool>@<pid>` when known or `<tool>#<path-derived suffix>` otherwise. These IDs belong to the current catalog. Resolve exact IDs first. Reject ambiguous names with candidate IDs.
+2. With multiple instances use `<tool>@<pid>` only when it uniquely identifies a route and does not shadow a tool name. Otherwise use `<tool>#<path-derived suffix>`. All IDs MUST be unique in the current catalog and preserve bare tool names. Resolve exact IDs first. Reject ambiguous names with candidate IDs.
 3. Match a workspace by path components, preferring the exact path, then the closest ancestor, then a unique descendant. Ties and unrelated paths yield no selection.
 
 ---

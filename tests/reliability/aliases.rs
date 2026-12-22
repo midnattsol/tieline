@@ -190,3 +190,128 @@ fn discovery_does_not_hide_a_credentialed_hard_link() {
         Some(json!(["/a", "other"]))
     );
 }
+
+#[test]
+fn two_aliases_for_different_listeners_in_one_process_stay_addressable() {
+    let d = Temp::new();
+    let pid = std::process::id();
+    let hub = Hub::new();
+    let endpoints = ["left", "right"].map(|name| {
+        let path = d.0.join(format!("{name}-{pid}.sock"));
+        let alias = d.0.join(format!("{name}.sock"));
+        let server = service(&path, name, Arc::default());
+        symlink(&path, &alias).unwrap();
+        assert!(hub.register_socket_with_token("editor", alias.clone(), name));
+        (name, alias, server)
+    });
+    let before = hub
+        .services()
+        .into_iter()
+        .map(|s| (s.endpoint.socket_path, s.id))
+        .collect::<std::collections::HashMap<_, _>>();
+    assert_eq!(before.len(), 2);
+    assert_ne!(before[&endpoints[0].1], before[&endpoints[1].1]);
+    for _ in 0..2 {
+        assert_eq!(hub.refresh_in(&d.0), 2);
+        let candidates = hub.resolve("editor").unwrap_err();
+        assert_eq!(candidates.kind(), ErrorKind::InvalidInput);
+        assert!(hub.resolve(&format!("editor@{pid}")).is_err());
+        for (name, alias, _) in &endpoints {
+            let id = &before[alias];
+            assert!(candidates.to_string().contains(id));
+            let route = hub.resolve(id).unwrap();
+            assert_eq!(route.endpoint.pid, Some(pid));
+            assert_eq!(&route.endpoint.socket_path, alias);
+            assert_eq!(
+                hub.call(&route.id, &req("ping")).data,
+                Some(json!([name, name]))
+            );
+            assert_eq!(
+                hub.select_for_workspace("editor", name).unwrap().id,
+                route.id
+            );
+        }
+    }
+    let hub = hub.with_pinned_only();
+    assert_eq!(hub.refresh(), 2);
+    for (path, id) in before {
+        assert_eq!(hub.socket_for(&id), Some(path));
+    }
+}
+
+#[test]
+fn generated_ids_cannot_shadow_literal_or_ambiguous_names() {
+    let d = Temp::new();
+    let pid = std::process::id();
+    let real = d.0.join(format!("editor-{pid}.sock"));
+    let other = d.0.join("other");
+    let _a = service(&real, "real", Arc::default());
+    let _b = service(&other, "other", Arc::default());
+    let hub = Hub::new();
+    assert!(hub.register_socket("editor", other.clone()));
+    assert_eq!(hub.refresh_in(&d.0), 2);
+    let pid_id = format!("editor@{pid}");
+    assert_eq!(hub.socket_for(&pid_id), Some(real.clone()));
+    let path_id = hub.select_for_workspace("editor", "other").unwrap().id;
+    let mut listeners = Vec::new();
+    for (name, label) in [(&pid_id, "literal"), (&path_id, "one"), (&path_id, "two")] {
+        let path = d.0.join(label);
+        listeners.push(service(&path, label, Arc::default()));
+        assert!(hub.register_socket(name, path));
+    }
+    for _ in 0..2 {
+        assert_eq!(
+            hub.call(&pid_id, &req("ping")).data,
+            Some(json!(["literal", null]))
+        );
+        for name in ["editor", &path_id] {
+            assert_eq!(
+                hub.resolve(name).unwrap_err().kind(),
+                ErrorKind::InvalidInput
+            );
+        }
+        for route in hub.services() {
+            assert_eq!(hub.socket_for(&route.id), Some(route.endpoint.socket_path));
+            assert_eq!(
+                hub.call(&route.id, &req("ping")).data,
+                Some(json!([route.manifest.workspace, null]))
+            );
+        }
+        assert_eq!(hub.refresh(), 5);
+    }
+}
+
+#[cfg(feature = "mcp-bridge")]
+#[test]
+fn mcp_can_call_every_id_listed_for_one_pid() {
+    use serde_json::Value;
+    let d = Temp::new();
+    let pid = std::process::id();
+    // Both names encode the same PID, even without registering aliases.
+    let _a = service(&d.0.join(format!("editor-{pid}.sock")), "a", Arc::default());
+    let _b = service(
+        &d.0.join(format!("editor-0{pid}.sock")),
+        "b",
+        Arc::default(),
+    );
+    let mut hub = Hub::new();
+    assert_eq!(hub.refresh_in(&d.0), 2);
+    let mut call = |service: &str, op: &str| -> Value {
+        let line = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"tieline_read","arguments":{"service":service,"op":op}}});
+        let reply =
+            mcp_bridge::handle_mcp_line(&mut hub, &line.to_string(), |_, _, _| Ok(())).unwrap();
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    let list = call("hub", "list");
+    let rows = list["services"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_ne!(rows[0]["id"], rows[1]["id"]);
+    assert_eq!(call("editor", "ping")["error"]["code"], "invalid_request");
+    for row in rows {
+        assert_eq!(row["pid"], pid);
+        let reply = call(row["id"].as_str().unwrap(), "ping");
+        assert_eq!(reply["data"], json!([row["workspace"], null]));
+    }
+}

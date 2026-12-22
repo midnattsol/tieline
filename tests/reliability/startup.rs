@@ -151,3 +151,32 @@ fn failed_checkpoint_does_not_replace_the_previous_socket_record() {
     fs::remove_dir(temp).unwrap();
     check_replay(&d, &point);
 }
+
+#[test]
+fn only_the_recorded_store_can_reclaim_an_orphan() {
+    let d = Temp::new();
+    let other = Temp::new();
+    let point = seed(&d);
+    let other_point = seed(&other);
+    let server = bind(&d, 16);
+    // Keep the bound inode past shutdown to simulate a process exiting without cleanup.
+    let parked = d.0.join("parked");
+    fs::rename(d.socket(), &parked).unwrap();
+    assert!(server.shutdown(ms(2000)));
+    fs::rename(parked, d.socket()).unwrap();
+
+    let inode = d.socket().metadata().unwrap().ino();
+    let recorded = files(&d.0.join("db"));
+    let foreign = files(&other.0.join("db"));
+    let fresh = other.0.join("new");
+    for dir in [fresh.clone(), other.0.join("db")] {
+        let result = agents::bind_persistent(ServerConfig::new(d.socket()), 1, 16, dir, auth);
+        assert!(matches!(result, Err(TransportError::Io(e)) if e.kind()==ErrorKind::AddrInUse));
+        assert_eq!(d.socket().metadata().unwrap().ino(), inode);
+        assert_eq!(files(&d.0.join("db")), recorded);
+        assert_eq!(files(&other.0.join("db")), foreign);
+        assert!(!fresh.exists());
+    }
+    check_replay(&d, &point);
+    check_replay(&other, &other_point);
+}

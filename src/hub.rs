@@ -22,7 +22,8 @@ use crate::transport::{
 /// A discovered live `tieline` service with its cached [`Manifest`].
 #[derive(Debug, Clone)]
 pub struct HubService {
-    /// Routing key in this catalog (e.g. `"edda"` when unique, or `"edda@1234"` when duplicated).
+    /// Unique routing key in this catalog. For multiple routes, the Hub uses
+    /// `tool@pid` when unambiguous or a path-derived `tool#…` key otherwise.
     pub id: String,
     /// Discovered local IPC endpoint metadata.
     pub endpoint: ServiceEndpoint,
@@ -205,6 +206,8 @@ impl Hub {
     }
 
     /// Resolve a routing key, reporting possible destinations for ambiguous names.
+    /// Use the IDs from [`Self::services`] for the current catalog. Multiple
+    /// sockets hosted by one process can share a tool name and PID.
     pub fn resolve(&self, service: &str) -> io::Result<HubService> {
         self.resolve_at(service).map(|(svc, _)| svc)
     }
