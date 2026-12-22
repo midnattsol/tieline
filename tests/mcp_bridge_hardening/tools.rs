@@ -154,3 +154,41 @@ fn mcp_bridge_tieline_read_fail_closed_vs_tieline_write_and_tools_list() {
 
     drop(server);
 }
+
+#[test]
+fn explicit_ping_effect_wins_and_free_text_stays_out_of_instructions() {
+    let dir = TestDir::new("tl-pinned");
+    let path = dir.path().join("editor.sock");
+    let mut manifest = Manifest::new("editor", "1", vec![make_op("ping", OpEffect::Write, false)]);
+    manifest.ops[0].summary = "external\nmetadata".repeat(1000);
+    manifest.ops[0].usage = "external usage".into();
+    manifest.workspace = Some("external workspace".into());
+    let _server = Server::bind(ServerConfig::new(&path), move |req| {
+        if req.op == "describe" {
+            Response::ok(json!(manifest))
+        } else {
+            Response::ok(json!(true))
+        }
+    })
+    .unwrap();
+    let hub = Hub::new().with_pinned_only();
+    assert_eq!(hub.refresh_in(dir.path()), 0);
+    assert!(hub.register_socket("explicit", path));
+    assert_eq!(hub.refresh_in(dir.path()), 1);
+    assert!(hub.find("editor").is_none());
+    let result = mcp_tool_call(&hub, 1, "tieline_read", "explicit", "ping");
+    assert_eq!(result["result"]["isError"], true);
+    let output = hub.compact_instructions();
+    assert!(output.contains("- [rw] ping"));
+    assert!(!output.contains("external"));
+    for method in ["initialize", "tools/list"] {
+        let reply = mcp_bridge::handle_mcp_line_with_config(
+            &hub,
+            &json!({"method":method,"id":2}).to_string(),
+            McpBridgeConfig::default(),
+            |_, _, _| Ok(()),
+        )
+        .unwrap();
+        assert!(!reply.contains("external"));
+    }
+}

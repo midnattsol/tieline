@@ -5,6 +5,9 @@ impl Hub {
     /// sockets registered via `register_socket`, queries `"describe"` on each live service, and
     /// refreshes the cached service table.
     pub fn refresh(&self) -> usize {
+        if self.pinned_only {
+            return self.load_endpoints(Vec::new());
+        }
         let dir = self
             .discovery_dir
             .read()
@@ -26,6 +29,9 @@ impl Hub {
                 .unwrap_or_else(PoisonError::into_inner);
             *guard = Some(dir.to_path_buf());
         }
+        if self.pinned_only {
+            return self.load_endpoints(Vec::new());
+        }
         let endpoints = discover_services_in(dir);
         self.load_endpoints(endpoints)
     }
@@ -36,7 +42,9 @@ impl Hub {
         let tool = tool.into();
         {
             let mut pinned = self.pinned.write().unwrap_or_else(PoisonError::into_inner);
-            if !pinned.iter().any(|(_, p)| p == &socket_path) {
+            if let Some((name, _)) = pinned.iter_mut().find(|(_, p)| p == &socket_path) {
+                name.clone_from(&tool);
+            } else {
                 pinned.push((tool.clone(), socket_path.clone()));
             }
         }
@@ -45,33 +53,50 @@ impl Hub {
             pid: None,
             socket_path,
         };
-        if let Some(manifest) = self.fetch_manifest(&endpoint) {
-            let mut services = self
-                .services
-                .write()
-                .unwrap_or_else(PoisonError::into_inner);
+        let manifest = self.fetch_manifest(&endpoint);
+        let mut services = self
+            .services
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        // A re-registration replaces the old binding even if describe failed.
+        // Keep the pin for refresh, but never retain a stale manifest or stream.
+        if !self
+            .pinned
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|(tool, path)| *path == endpoint.socket_path && *tool == endpoint.tool)
+        {
+            return false;
+        }
+        let mut pool = self.pool();
+        pool.idle.remove(&endpoint.socket_path);
+        pool.revision = pool.revision.wrapping_add(1);
+        services.retain(|s| s.endpoint.socket_path != endpoint.socket_path);
+        let registered = manifest.is_some();
+        if let Some(manifest) = manifest {
             let id = endpoint.tool.clone();
-            services.retain(|s| s.endpoint.socket_path != endpoint.socket_path);
             services.push(HubService {
                 id,
                 endpoint,
                 manifest,
             });
-            disambiguate_ids(&mut services);
-            true
-        } else {
-            false
         }
+        disambiguate_ids(&mut services);
+        registered
     }
 
     fn load_endpoints(&self, mut endpoints: Vec<ServiceEndpoint>) -> usize {
+        let revision = self.pool().revision;
         let pinned = self
             .pinned
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         for (tool, path) in pinned {
-            if !endpoints.iter().any(|e| e.socket_path == path) {
+            if let Some(endpoint) = endpoints.iter_mut().find(|e| e.socket_path == path) {
+                endpoint.tool = tool;
+            } else {
                 endpoints.push(ServiceEndpoint {
                     tool,
                     pid: None,
@@ -93,16 +118,18 @@ impl Hub {
         }
         disambiguate_ids(&mut next_services);
 
-        self.sessions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
-        let len = next_services.len();
-        *self
+        let mut services = self
             .services
             .write()
-            .unwrap_or_else(PoisonError::into_inner) = next_services;
-        len
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut pool = self.pool();
+        // A registration or fresher catalog won the race with discovery.
+        if pool.revision == revision {
+            pool.revision = revision.wrapping_add(1);
+            pool.idle.clear();
+            *services = next_services;
+        }
+        services.len()
     }
 
     fn fetch_manifest(&self, endpoint: &ServiceEndpoint) -> Option<Manifest> {
@@ -113,24 +140,32 @@ impl Hub {
         if let Some(tok) = self.socket_token(&endpoint.socket_path) {
             req = req.with_token(tok);
         }
-        let resp = client.call(&req).ok()?;
+        let resp = client.describe(&req).ok()?;
         if !resp.ok {
             return None;
         }
-        Manifest::from_description(resp.data?).ok()
+        let manifest = Manifest::from_description(resp.data?).ok()?;
+        manifest.validate().ok()?;
+        Some(manifest)
     }
 }
 
-fn disambiguate_ids(services: &mut [HubService]) {
+pub(super) fn disambiguate_ids(services: &mut [HubService]) {
     let mut counts = HashMap::<String, usize>::new();
     for s in services.iter() {
         *counts.entry(s.endpoint.tool.clone()).or_insert(0) += 1;
     }
-    for (idx, s) in services.iter_mut().enumerate() {
+    for s in services.iter_mut() {
         if counts.get(&s.endpoint.tool).copied().unwrap_or(0) > 1 {
             s.id = match s.endpoint.pid {
                 Some(pid) => format!("{}@{pid}", s.endpoint.tool),
-                None => format!("{}#{idx}", s.endpoint.tool),
+                None => {
+                    // Independent of directory order and unrelated services.
+                    use std::hash::{DefaultHasher, Hash, Hasher};
+                    let mut h = DefaultHasher::new();
+                    s.endpoint.socket_path.hash(&mut h);
+                    format!("{}#{}", s.endpoint.tool, h.finish())
+                }
             };
         } else {
             s.id = s.endpoint.tool.clone();

@@ -15,7 +15,8 @@ fn make_pair_session(server_frames: Vec<String>) -> (Session, std::thread::JoinH
     });
     let session = Client::new("unused")
         .with_timeout(Duration::from_secs(2))
-        .session_from_stream(client_sock);
+        .session_from_stream(client_sock)
+        .unwrap();
     (session, handle)
 }
 
@@ -45,6 +46,7 @@ fn call_with_events_checks_id_and_zero_timeout_guard() {
         TransportError::Io(e) => assert_eq!(e.kind(), io::ErrorKind::TimedOut),
         other => panic!("expected TimedOut, got {other:?}"),
     }
+    drop(zero_session);
     let _ = zero_handle.join();
 
     let err_resp = Response::err(ErrorCode::Timeout, "server timeout").with_id(Some(1));
@@ -87,7 +89,7 @@ fn write_frame_classified_treats_partial_write_and_timeout_as_ambiguous_after_se
         flush_err: None,
     };
     assert!(matches!(
-        write_frame_classified(&mut w_pipe, &req, &mut Vec::new()),
+        write_frame_classified(&mut w_pipe, &req, &mut Vec::new(), DEFAULT_MAX_LINE_BYTES),
         Err(CallError::BeforeSend(_))
     ));
 
@@ -98,7 +100,12 @@ fn write_frame_classified_treats_partial_write_and_timeout_as_ambiguous_after_se
         flush_err: None,
     };
     assert!(matches!(
-        write_frame_classified(&mut w_timeout, &req, &mut Vec::new()),
+        write_frame_classified(
+            &mut w_timeout,
+            &req,
+            &mut Vec::new(),
+            DEFAULT_MAX_LINE_BYTES
+        ),
         Err(CallError::AfterSend(_))
     ));
 
@@ -109,7 +116,12 @@ fn write_frame_classified_treats_partial_write_and_timeout_as_ambiguous_after_se
         flush_err: None,
     };
     assert!(matches!(
-        write_frame_classified(&mut w_partial, &req, &mut Vec::new()),
+        write_frame_classified(
+            &mut w_partial,
+            &req,
+            &mut Vec::new(),
+            DEFAULT_MAX_LINE_BYTES
+        ),
         Err(CallError::AfterSend(_))
     ));
 
@@ -120,7 +132,7 @@ fn write_frame_classified_treats_partial_write_and_timeout_as_ambiguous_after_se
         flush_err: Some(io::ErrorKind::BrokenPipe),
     };
     assert!(matches!(
-        write_frame_classified(&mut w_flush, &req, &mut Vec::new()),
+        write_frame_classified(&mut w_flush, &req, &mut Vec::new(), DEFAULT_MAX_LINE_BYTES),
         Err(CallError::AfterSend(_))
     ));
 }

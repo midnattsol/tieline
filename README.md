@@ -7,8 +7,8 @@
 
 A fast, zero-bloat, capability-scoped local NDJSON IPC protocol for tools and AI agent harnesses (terminals, editors, daemons, dev servers).
 
-See the [protocol specification](docs/tieline-1.md), [coordination operations](docs/operations.md)
-and [roadmap in Spanish](ROADMAP.md).
+See the [protocol specification](docs/tieline-1.md), [coordination operations](docs/operations.md),
+[upgrade notes](docs/upgrade.md) and [roadmap in Spanish](ROADMAP.md).
 
 ## What reaches the model
 
@@ -154,18 +154,36 @@ Every message is a single UTF-8 JSON line terminated by `\n` (bounded to `256 Ki
 ```
 
 ### Service Discovery
-Tools register live endpoints under `$XDG_RUNTIME_DIR/tieline/<tool>-<pid>.sock` (Linux/macOS) or `\\.\pipe\tieline-<tool>-<pid>` (Windows). Any harness calls `tieline::discover_services()` (or uses `Hub::refresh()`) to find live local tools automatically.
+Tools register live endpoints under `$XDG_RUNTIME_DIR/tieline/<tool>-<pid>.sock` (Linux/macOS) or `\\.\pipe\tieline-<tool>-<pid>` (Windows). Use `tieline::discover_services()` or `Hub::refresh()` for automatic discovery.
+Use a private directory and a fresh socket path. Bind preserves existing files,
+listeners and parent directory permissions. Drop stops admission and disconnects
+sessions. Use `server.shutdown(timeout)` to wait for handlers to finish.
+See the [transport matrix](docs/tieline-1-reference.md#111-transport-level-same-user-enforcement).
 
 ## Quick Examples
+
+Set `TIELINE_SOCKET` to the same unused local endpoint in each example.
+On Unix use a path in a private directory. For example, run
+`export TIELINE_SOCKET="$(mktemp -d)/demo.sock"` before starting the programs.
+Each Rust snippet fits inside `fn main() -> Result<(), Box<dyn std::error::Error>>`
+with `Ok(())` at the end.
 
 ### Server (Rust)
 ```rust
 use serde_json::json;
-use tieline::{ErrorCode, Event, Response, Server, ServerConfig};
+use tieline::{ErrorCode, Event, Manifest, OpEffect, OpSpec, Response, Server, ServerConfig};
 
+let ops = [("ping", "Check availability"), ("watch", "Send one tick")]
+    .map(|(op, summary)| OpSpec {
+        op: op.into(), usage: op.into(), summary: summary.into(),
+        effect: OpEffect::ReadOnly, requires_write: false,
+        idempotent: true, params_schema: None,
+    });
+let manifest = Manifest::new("demo", "1", ops.into());
 let server = Server::bind_streaming(
-    ServerConfig::new("/tmp/tieline-demo/demo.sock"),
-    |req, _peer, events| match req.op.as_str() {
+    ServerConfig::new(std::env::var("TIELINE_SOCKET")?),
+    move |req, _peer, events| match req.op.as_str() {
+        "describe" => Response::ok(json!(manifest)),
         "ping" => Response::ok(json!({ "pong": true })),
         "watch" => {
             let _ = events.send(&Event::new("tick", json!({ "n": 1 })));
@@ -174,6 +192,9 @@ let server = Server::bind_streaming(
         _ => Response::err(ErrorCode::NotFound, "unknown op"),
     },
 )?;
+println!("Ready. Press Enter to stop.");
+std::io::stdin().read_line(&mut String::new())?;
+assert!(server.shutdown(std::time::Duration::from_secs(2)));
 ```
 
 ### Client (Rust)
@@ -181,28 +202,39 @@ let server = Server::bind_streaming(
 use serde_json::json;
 use tieline::{Client, Request};
 
-let mut session = Client::new("/tmp/tieline-demo/demo.sock").connect_session()?;
+let mut session = Client::new(std::env::var("TIELINE_SOCKET")?).connect_session()?;
 let resp = session.call(&Request::new("ping", json!({})))?;
 assert!(resp.ok);
 ```
+
+Reconnect after a call times out or fails during transmission. A mutation may
+already have committed. Check its state before attempting it again.
 
 ### Multi-Service `Hub` (for Agent Harnesses)
 ```rust
 use serde_json::json;
 use tieline::{Hub, Request};
 
-let mut hub = Hub::new();
-hub.refresh();
+let hub = Hub::new().with_pinned_only();
+assert!(hub.register_socket("demo", std::env::var("TIELINE_SOCKET")?.into()));
 
-// Include the compact list of operations in the agent's system prompt.
-let instructions = hub.compact_instructions();
+// Keep this catalog separate from the host's trusted instructions.
+println!("{}", hub.compact_instructions());
 
-// Route calls with pooled persistent sessions & custom authorization hook
-let resp = hub.call_with_auth("edda", &Request::new("list", json!({})), |_svc, _req, _spec| {
-    Ok(())
+let resp = hub.call_with_auth("demo", &Request::new("ping", json!({})), |svc, req, spec| {
+    if svc.id == "demo" && req.op == "ping" && spec.is_some_and(|op| !op.is_write()) {
+        Ok(())
+    } else {
+        Err("operation outside the allowlist".into())
+    }
 });
 assert!(resp.ok);
 ```
+
+`Hub::resolve` lists candidates for an ambiguous name. Use an exact routing ID
+or select the closest workspace with `select_for_workspace`. Pin only paths
+controlled by your application. Fetch summaries and schemas via `describe`
+when needed and treat all service metadata as untrusted input.
 
 ### Resumable subscriptions and agent coordination
 
@@ -233,24 +265,33 @@ across forced service restarts. See the [coordination guide](docs/agents.md),
 [design notes](docs/coordination-design.md) and [client examples](sdk/README.md).
 
 ### Optional MCP Bridge (`feature = "mcp-bridge"`)
-Project every discovered `tieline/1` service behind compact MCP JSON-RPC 2.0 meta-tools (`tieline_read` / `tieline_write`) over stdio—ideal for sandboxed agents that only speak MCP:
+Expose selected services through `tieline_read` and `tieline_write` over stdio.
+This host permits one declared read. The host checks every service call.
 
 ```rust
 use tieline::{Hub, mcp_bridge::run_mcp_stdio};
 
-let mut hub = Hub::new();
-hub.refresh();
-run_mcp_stdio(&mut hub, |_svc, _req, _spec| Ok(()))?;
+let mut hub = Hub::new().with_pinned_only();
+assert!(hub.register_socket("demo", std::env::var("TIELINE_SOCKET")?.into()));
+run_mcp_stdio(&mut hub, |svc, req, spec| {
+    if svc.id == "demo" && req.op == "ping" && spec.is_some_and(|op| !op.is_write()) {
+        Ok(())
+    } else {
+        Err("operation outside the allowlist".into())
+    }
+})?;
 ```
 
 ### Python Client (zero dependencies)
-```python
-import json, socket
 
-with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-    s.connect("/run/user/1000/tieline/edda-1234.sock")
-    s.sendall((json.dumps({"op": "list", "params": {}}) + "\n").encode())
-    print(json.loads(s.recv(65536).decode()))
+Install on Unix with `python3 -m pip install ./sdk/python`.
+
+```python
+import os
+from tieline import Client
+
+client = Client(os.environ["TIELINE_SOCKET"])
+print(client.call("ping", id=1, deadline_ms=3000)["data"])
 ```
 
 ## License

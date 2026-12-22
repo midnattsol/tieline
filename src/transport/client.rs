@@ -20,18 +20,39 @@ pub(crate) enum CallError {
     AfterSend(TransportError),
 }
 
-type TimeoutSetter = Box<dyn Fn(Option<Duration>) -> io::Result<()> + Send>;
+mod description;
+mod stream;
+use stream::{Stream, remaining};
+
+#[derive(Debug)]
+struct ResumeError {
+    message: String,
+    reason: String,
+}
+impl std::fmt::Display for ResumeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for ResumeError {}
+
+impl TransportError {
+    /// Machine-readable server reason for a rejected replay request, if supplied.
+    pub fn error_reason(&self) -> Option<&str> {
+        let Self::Io(error) = self else { return None };
+        Some(&error.get_ref()?.downcast_ref::<ResumeError>()?.reason)
+    }
+}
 
 /// Persistent local `tieline` session keeping a single IPC stream open across multiple calls
 /// and asynchronous push [`Event`] frames.
 pub struct Session {
-    reader: BufReader<Box<dyn io::Read + Send>>,
+    reader: BufReader<Stream>,
     last_frame_bytes: usize,
     scratch: Vec<u8>,
-    writer: Box<dyn Write + Send>,
+    invalid: bool,
     max_line_bytes: usize,
     io_timeout: Duration,
-    set_read_timeout: Option<TimeoutSetter>,
 }
 
 impl Session {
@@ -40,18 +61,79 @@ impl Session {
 
     /// Sends a request without waiting for a response (useful before reading streamed events).
     pub fn send_request(&mut self, req: &Request) -> Result<(), TransportError> {
-        framing::write_using(&mut self.writer, req, usize::MAX, &mut self.scratch)
+        self.ensure_open()?;
+        self.reader.get_mut().deadline = Some(Instant::now() + self.io_timeout);
+        let result = framing::write_using(
+            self.reader.get_mut(),
+            req,
+            self.max_line_bytes,
+            &mut self.scratch,
+        );
+        if matches!(result, Err(TransportError::Io(_))) {
+            self.invalidate();
+        }
+        result
     }
 
-    /// Reads the next NDJSON frame ([`Response`] or push [`Event`]) from the session.
+    fn ensure_open(&self) -> Result<(), TransportError> {
+        if self.invalid {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "session invalidated; reconnect before sending",
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    fn invalidate(&mut self) {
+        self.invalid = true;
+        self.reader.get_mut().close();
+    }
+
+    /// Reads the next response or event. Discard a session on framing errors.
     pub fn read_frame(&mut self) -> Result<Option<StreamFrame>, TransportError> {
-        let Some(line) =
-            framing::read_line(&mut self.reader, self.max_line_bytes, &mut self.scratch)?
-        else {
-            return Ok(None);
-        };
-        self.last_frame_bytes = line.len();
-        Ok(Some(serde_json::from_str(&line)?))
+        self.ensure_open()?;
+        self.reader.get_mut().deadline = Some(Instant::now() + self.io_timeout);
+        self.next_frame()
+    }
+
+    fn next_frame(&mut self) -> Result<Option<StreamFrame>, TransportError> {
+        loop {
+            remaining(self.reader.get_ref().deadline)?;
+            let line = match framing::read_line(
+                &mut self.reader,
+                self.max_line_bytes,
+                &mut self.scratch,
+            ) {
+                Ok(Some(line)) => line,
+                Ok(None) => {
+                    self.invalidate();
+                    return Ok(None);
+                }
+                Err(err) => {
+                    if !self.scratch.is_empty()
+                        || !matches!(&err,TransportError::Io(e) if e.kind()==io::ErrorKind::TimedOut)
+                    {
+                        self.invalidate()
+                    }
+                    return Err(err);
+                }
+            };
+            if line.trim().is_empty() {
+                continue;
+            }
+            self.last_frame_bytes = line.len();
+            let frame = serde_json::from_str(line);
+            if frame.is_err() {
+                self.invalidate()
+            }
+            if let Err(e) = remaining(self.reader.get_ref().deadline) {
+                self.invalidate();
+                return Err(e.into());
+            }
+            return Ok(Some(frame?));
+        }
     }
 
     /// Byte length of the last received JSON line without the line terminator.
@@ -61,8 +143,13 @@ impl Session {
 
     /// Reads the next asynchronous push [`Event`] from a subscribed session.
     pub fn read_event(&mut self) -> Result<Option<Event>, TransportError> {
+        self.read_event_timeout(self.io_timeout)
+    }
+
+    fn next_event(&mut self) -> Result<Option<Event>, TransportError> {
+        self.ensure_open()?;
         loop {
-            match self.read_frame()? {
+            match self.next_frame()? {
                 Some(StreamFrame::Event(ev)) => return Ok(Some(ev)),
                 Some(StreamFrame::Response(_)) => continue,
                 None => return Ok(None),
@@ -77,26 +164,21 @@ impl Session {
         &mut self,
         mut on_event: impl FnMut(Event) -> io::Result<()>,
     ) -> Result<(), TransportError> {
-        self.apply_read_timeout(None);
-        let result = (|| {
-            while let Some(event) = self.read_event()? {
-                on_event(event)?;
-            }
-            Ok(())
-        })();
-        self.restore_read_timeout();
-        result
+        self.reader.get_mut().deadline = None;
+        while let Some(event) = self.next_event()? {
+            on_event(event)?
+        }
+        Ok(())
     }
 
-    /// Reads the next push [`Event`] waiting up to `timeout` before returning `TimedOut`.
+    /// Reads the next event within the given time. An idle timeout before
+    /// any bytes arrive leaves the subscription usable.
     pub fn read_event_timeout(
         &mut self,
         timeout: Duration,
     ) -> Result<Option<Event>, TransportError> {
-        self.apply_read_timeout(Some(timeout));
-        let res = self.read_event();
-        self.restore_read_timeout();
-        res
+        self.reader.get_mut().deadline = Instant::now().checked_add(timeout);
+        self.next_event()
     }
 
     /// Subscribes this persistent session to `topics` via the built-in `"subscribe"` op.
@@ -130,16 +212,18 @@ impl Session {
                 msg,
             )));
         }
-        resp.data
+        let id = resp
+            .data
             .as_ref()
             .and_then(|d| d.get("subscription_id"))
-            .and_then(serde_json::Value::as_u64)
-            .ok_or_else(|| {
-                TransportError::Io(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "missing subscription_id in subscribe response",
-                ))
-            })
+            .and_then(serde_json::Value::as_u64);
+        id.ok_or_else(|| {
+            self.invalidate();
+            TransportError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing subscription_id in subscribe response",
+            ))
+        })
     }
 
     /// Requests ordered replay on a fresh session. Pass zero for the beginning,
@@ -159,15 +243,48 @@ impl Session {
         }
         req.token = token.map(str::to_owned);
         let resp = self.call(&req)?;
-        if let Some(err) = resp.error {
+        if let Some(ref err) = resp.error {
             let kind = match err.code {
                 crate::ErrorCode::Denied => io::ErrorKind::PermissionDenied,
                 crate::ErrorCode::Busy => io::ErrorKind::WouldBlock,
                 _ => io::ErrorKind::InvalidInput,
             };
-            return Err(io::Error::new(kind, err.message).into());
+            if let Some(reason) = resp.error_reason() {
+                return Err(io::Error::new(
+                    kind,
+                    ResumeError {
+                        message: err.message.clone(),
+                        reason: reason.into(),
+                    },
+                )
+                .into());
+            }
+            return Err(io::Error::new(kind, err.message.clone()).into());
         }
-        Ok(serde_json::from_value(resp.data.unwrap_or_default())?)
+        let sub =
+            serde_json::from_value::<crate::ReplaySubscription>(resp.data.unwrap_or_default());
+        match sub {
+            Ok(s)
+                if resp.ok
+                    && !s.epoch.is_empty()
+                    && epoch.is_none_or(|e| s.epoch == e)
+                    && s.head
+                        .checked_sub(cursor)
+                        .is_some_and(|n| s.replayed as u64 <= n) =>
+            {
+                Ok(s)
+            }
+            other => {
+                self.invalidate();
+                Err(match other {
+                    Err(e) => e.into(),
+                    _ => {
+                        io::Error::new(io::ErrorKind::InvalidData, "invalid replay acknowledgement")
+                            .into()
+                    }
+                })
+            }
+        }
     }
 
     /// Unsubscribes `subscription_id` (or all subscriptions on this session when `None`).
@@ -192,6 +309,7 @@ impl Session {
             .unwrap_or(0) as usize)
     }
 
+    /// An error after sending invalidates the session. Reconnect before any new call.
     /// Sends a request and waits for its matching [`Response`], delivering push [`Event`] frames
     /// to `on_event` until `max_total_timeout` (clamped to [`Self::MAX_CALL_TIMEOUT`]) elapses.
     pub fn call_with_events<F>(
@@ -228,10 +346,34 @@ impl Session {
                 )))
             })?;
 
-        write_frame_classified(&mut self.writer, req, &mut self.scratch)?;
+        self.ensure_open().map_err(CallError::BeforeSend)?;
+        remaining(Some(deadline)).map_err(|e| CallError::BeforeSend(e.into()))?;
+        self.reader.get_mut().deadline = Some(deadline);
+        // Keep this set on unwind too. A callback panic leaves an unread reply.
+        self.invalid = true;
+        if let Err(e) = write_frame_classified(
+            self.reader.get_mut(),
+            req,
+            &mut self.scratch,
+            self.max_line_bytes,
+        ) {
+            if matches!(
+                e,
+                CallError::BeforeSend(TransportError::FrameTooLarge(_) | TransportError::Serde(_))
+            ) {
+                self.invalid = false;
+            } else {
+                self.invalidate();
+            }
+            return Err(e);
+        }
 
         let res = self.read_response_until_deadline(req.id, deadline, &mut on_event);
-        self.restore_read_timeout();
+        if res.is_err() {
+            self.invalidate()
+        } else {
+            self.invalid = false
+        }
         res.map_err(CallError::AfterSend)
     }
 
@@ -272,9 +414,8 @@ impl Session {
             if remaining.is_zero() {
                 return Err(TransportError::Io(io::Error::from(io::ErrorKind::TimedOut)));
             }
-            self.apply_read_timeout(Some(remaining.min(self.io_timeout)));
 
-            match self.read_frame() {
+            match self.next_frame() {
                 Ok(Some(StreamFrame::Event(ev))) => on_event(ev),
                 Ok(Some(StreamFrame::Response(resp))) => {
                     if req_id.is_some() && resp.id != req_id {
@@ -294,29 +435,9 @@ impl Session {
                         "server closed connection without response",
                     )));
                 }
-                Err(TransportError::Io(e))
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-                    ) =>
-                {
-                    if Instant::now() >= deadline {
-                        return Err(TransportError::Io(io::Error::from(io::ErrorKind::TimedOut)));
-                    }
-                }
                 Err(e) => return Err(e),
             }
         }
-    }
-
-    fn apply_read_timeout(&self, timeout: Option<Duration>) {
-        if let Some(ref setter) = self.set_read_timeout {
-            let _ = setter(timeout);
-        }
-    }
-
-    fn restore_read_timeout(&self) {
-        self.apply_read_timeout(Some(self.io_timeout));
     }
 }
 
@@ -324,8 +445,12 @@ fn write_frame_classified<W: Write, T: serde::Serialize>(
     writer: &mut W,
     value: &T,
     bytes: &mut Vec<u8>,
+    limit: usize,
 ) -> Result<(), CallError> {
     framing::encode(bytes, value).map_err(|e| CallError::BeforeSend(TransportError::Serde(e)))?;
+    if bytes.len() - 1 > limit {
+        return Err(CallError::BeforeSend(TransportError::FrameTooLarge(limit)));
+    }
     let mut written = 0usize;
     while written < bytes.len() {
         match writer.write(&bytes[written..]) {

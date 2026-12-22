@@ -1,6 +1,8 @@
 //! Local `tieline` NDJSON server, cooperative cancellation, and streaming `EventSender`.
 
-use std::io::{self, BufReader, Write};
+#[cfg(any(unix, windows))]
+use std::io::BufReader;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 #[cfg(any(unix, windows))]
 use std::sync::atomic::AtomicUsize;
@@ -13,12 +15,16 @@ use std::time::Duration;
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 
-use crate::protocol::{ErrorCode, Event, Request, Response};
+#[cfg(any(unix, windows))]
+use crate::protocol::ErrorCode;
+use crate::protocol::{Event, Request, Response};
 use crate::pubsub::EventBus;
 
 #[cfg(unix)]
 use super::discovery::verify_peer_credentials;
-use super::framing::{self, write_bounded_frame, write_frame};
+#[cfg(any(unix, windows))]
+use super::framing::write_frame;
+use super::framing::{self, write_bounded_frame};
 use super::{DEFAULT_MAX_CONCURRENT_CLIENTS, DEFAULT_MAX_LINE_BYTES, PeerCred, TransportError};
 
 /// Cooperative cancellation handle for in-flight blocking requests (e.g. `wait`).
@@ -104,7 +110,14 @@ impl ServerConfig {
 pub struct Server {
     pub(super) socket_path: PathBuf,
     #[cfg(unix)]
-    pub(super) latest_symlink: Option<PathBuf>,
+    _endpoint: endpoint::Endpoint,
+    #[cfg(unix)]
+    stop: UnixStream,
+    #[cfg(windows)]
+    pub(super) stop: super::windows::Signal,
+    #[cfg(any(unix, windows))]
+    pub(super) sessions: Arc<session::Sessions>,
+    pub(super) listener: Option<std::thread::JoinHandle<()>>,
     pub(super) shutdown: Arc<AtomicBool>,
     pub(super) event_bus: Option<EventBus>,
     pub(crate) managed_bus: bool,
@@ -114,6 +127,11 @@ impl Server {
     /// Returns the bound socket or Named Pipe path.
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
+    }
+
+    #[cfg(all(unix, feature = "persistence"))]
+    pub(crate) fn endpoint_identity(&self) -> (u64, u64) {
+        self._endpoint.owned_identity()
     }
 
     /// Returns the attached [`EventBus`], if configured via [`ServerConfig::with_event_bus`].
@@ -155,15 +173,24 @@ impl Server {
     where
         F: Fn(Request, PeerCred, &EventSender) -> Response + Send + Sync + 'static,
     {
-        let listener = bind_unix_listener(&config)?;
+        let (listener, endpoint) = endpoint::Endpoint::bind(&config)?;
+        let (stop, wake) = UnixStream::pair()?;
 
         let clients = Connections::new(&config, handler);
         let shutdown = clients.shutdown.clone();
-        thread::Builder::new()
+        let sessions = clients.sessions.clone();
+        let listener = thread::Builder::new()
             .name("tieline-accept".to_owned())
             .spawn(move || {
-                // Blocking `accept()` = 0 wakeups / 0% CPU when idle; `Drop` wakes it cleanly.
-                for incoming in listener.incoming() {
+                // Wait for either an incoming connection or an explicit stop signal.
+                while !clients.shutdown.load(Ordering::Acquire) {
+                    match endpoint::wait(&listener, &wake) {
+                        Ok(false) => break,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                        Ok(true) => {}
+                    }
+                    let incoming = listener.accept().map(|(s, _)| s);
                     if clients.shutdown.load(Ordering::Acquire) {
                         break;
                     }
@@ -188,6 +215,9 @@ impl Server {
                     if clients.shutdown.load(Ordering::Acquire) {
                         break;
                     }
+                    if stream.set_nonblocking(false).is_err() {
+                        continue;
+                    }
                     let peer = match verify_peer_credentials(&stream) {
                         Ok(p) => p,
                         Err(e) => {
@@ -204,7 +234,10 @@ impl Server {
 
         Ok(Self {
             socket_path: config.socket_path,
-            latest_symlink: config.latest_symlink,
+            _endpoint: endpoint,
+            stop,
+            sessions,
+            listener: Some(listener),
             shutdown,
             managed_bus: false,
             event_bus: config.event_bus,
@@ -230,27 +263,39 @@ impl Server {
     }
 }
 
+impl Server {
+    /// Stop admitting requests, disconnect sessions and wait for worker cleanup.
+    /// Call from outside handlers. A non-cooperative handler can outlive the timeout.
+    pub fn shutdown(mut self, timeout: Duration) -> bool {
+        self.stop_accepting();
+        #[cfg(any(unix, windows))]
+        return self.sessions.wait(timeout);
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = timeout;
+            true
+        }
+    }
+
+    fn stop_accepting(&mut self) {
+        if self.shutdown.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        #[cfg(any(unix, windows))]
+        self.sessions.stop();
+        #[cfg(unix)]
+        let _ = self.stop.shutdown(std::net::Shutdown::Both);
+        #[cfg(windows)]
+        self.stop.set();
+        if let Some(listener) = self.listener.take() {
+            let _ = listener.join();
+        }
+    }
+}
+
 impl Drop for Server {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
-        #[cfg(unix)]
-        {
-            let _ = UnixStream::connect(&self.socket_path);
-            let _ = std::fs::remove_file(&self.socket_path);
-            if let Some(ref sym) = self.latest_symlink
-                && std::fs::read_link(sym).ok().as_deref() == Some(self.socket_path.as_path())
-            {
-                let _ = std::fs::remove_file(sym);
-            }
-        }
-        #[cfg(windows)]
-        {
-            // Connect once to unblock a pending `ConnectNamedPipe` call in the accept loop.
-            let _ = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&self.socket_path);
-        }
+        self.stop_accepting();
     }
 }
 
@@ -271,49 +316,13 @@ impl Drop for SessionCleanupGuard<'_> {
 }
 
 #[cfg(unix)]
-fn bind_unix_listener(config: &ServerConfig) -> Result<UnixListener, TransportError> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+mod endpoint;
+#[cfg(unix)]
+pub(crate) use endpoint::remove_stale as recover_endpoint;
 
-    if let Some(parent) = config.socket_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        let existed = parent.exists();
-        std::fs::create_dir_all(parent)?;
-        let should_chmod = if !existed {
-            true
-        } else if let Ok(meta) = std::fs::metadata(parent) {
-            let euid = unsafe { libc::geteuid() };
-            // Avoid tightening shared/sticky directories like `/tmp` or dirs owned by another user.
-            meta.uid() == euid && (meta.mode() & 0o1000) == 0
-        } else {
-            false
-        };
-        if should_chmod {
-            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
-        }
-    }
-    let _ = std::fs::remove_file(&config.socket_path);
-
-    let listener = UnixListener::bind(&config.socket_path)?;
-    if let Err(e) =
-        std::fs::set_permissions(&config.socket_path, std::fs::Permissions::from_mode(0o600))
-    {
-        let _ = std::fs::remove_file(&config.socket_path);
-        return Err(TransportError::Io(e));
-    }
-
-    if let Some(ref sym) = config.latest_symlink {
-        let tmp = sym.with_extension(format!("tmp.{}", std::process::id()));
-        let _ = std::fs::remove_file(&tmp);
-        if std::os::unix::fs::symlink(&config.socket_path, &tmp).is_ok() {
-            let _ = std::fs::rename(&tmp, sym);
-        }
-    }
-    Ok(listener)
-}
-
+#[cfg(any(unix, windows))]
 mod cancellation;
 #[cfg(any(unix, windows))]
-mod session;
+pub(super) mod session;
 #[cfg(any(unix, windows))]
 pub(super) use session::Connections;

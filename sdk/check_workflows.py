@@ -43,6 +43,42 @@ def workspace(root):
         for name in trees:
             tx("rollback", name)
 
+    (root / ".gitignore").write_text("local.txt\n")
+    git("add", ".gitignore")
+    git("commit", "-m", "ignore local data")
+    (root / "local.txt").write_text("local data")
+    tree = Path(tx("begin", "collision"))
+    try:
+        (tree / ".gitignore").write_text("")
+        (tree / "local.txt").write_text("proposed data")
+        tip = tx("propose", "collision")
+        tx("validate", "collision", sys.executable, "-c", "pass")
+        tx("commit", "collision", tip, succeeds=False)
+        assert (root / "local.txt").read_text() == "local data"
+    finally:
+        tx("rollback", "collision")
+
+    # Two proposals share the same checkout and base. Exactly one can win.
+    tips = {}
+    try:
+        for name in ("left", "right"):
+            tree = Path(tx("begin", name))
+            (tree / name).write_text(name)
+            tips[name] = tx("propose", name)
+            tx("validate", name, sys.executable, "-c", "pass")
+        attempts = [sp.Popen([sys.executable, ROOT/"sdk/python/tieline_workspace.py",
+                              "commit", name, tip], cwd=root, stdout=sp.PIPE, stderr=sp.PIPE)
+                    for name, tip in tips.items()]
+        for attempt in attempts:
+            attempt.communicate(timeout=10)
+        assert sum(p.returncode == 0 for p in attempts) == 1
+        assert git("rev-parse", "HEAD") in tips.values()
+        assert sum((root/name).exists() for name in tips) == 1
+    finally:
+        for name in tips:
+            tx("rollback", name)
+
+
 
 def await_file(path, child):
     for _ in range(200):
@@ -75,6 +111,110 @@ def mailbox(root):
             alice.call("agent.question", dict(id="second", to="bob", text="after reboot"))
             await_file(root/"second", p)
             assert (root/"second").read_text() == "after reboot"
+        finally:
+            p.terminate()
+            p.wait(timeout=5)
+
+
+def replay_pruned(root):
+    path = root/"a.sock"
+    mail = root/"mail"
+    mail.mkdir(mode=0o700)
+    checkpoint = mail/"checkpoint.json"
+    alice, bob = (Client(path, u, "test") for u in ("alice", "bob"))
+    env = dict(os.environ, TIELINE_SOCKET=str(path), TIELINE_TOKEN="bob")
+    callback = ("import sys,pathlib,json;data=json.load(sys.stdin)['data'];"
+                "pathlib.Path(data['id']).open('a').write(json.dumps(data)+'\\n')")
+    cmd = [sys.executable, ROOT/"sdk/python/tieline_mailbox.py", "--kinds", "done,grant,handoff",
+           "test", "bob", mail, sys.executable, "-c", callback]
+    with serve(path, root/"state"):
+        start = bob.call("agent.snapshot")["data"]
+        checkpoint.write_text(json.dumps(dict(inbox="agent.test.bob.", epoch=start["epoch"], cursor=0)))
+        for key in ("reused", "gone"):
+            alice.call("agent.done", {"id":key,"to":"bob","text":"old"})
+            bob.call("agent.ack", {"id":key})
+        alice.call("maintenance.prune", {"before_ms": time.time_ns() // 1000000})
+        alice.call("agent.done", {"id":"reused","to":"bob","text":"new"})
+        alice.call("agent.done", {"id":"next","to":"bob","text":"still pending"})
+        alice.request_access("bob", "index", "view", "approval", 60000)
+        task = dict(id="t", files=[], progress="ok", pending_tests=[], revision=0)
+        alice.call("task.update", task)
+        alice.call("handoff", dict(id="obsolete", task="t", revision=1, to="bob", objective="ship"))
+        alice.call("task.update", dict(task, revision=1))
+        head = bob.call("agent.snapshot")["data"]["cursor"]
+        p = sp.Popen(cmd, cwd=root, env=env)
+        try:
+            for name in ("reused", "next", "approval"):
+                await_file(root/name, p)
+            for _ in range(100):
+                if json.loads(checkpoint.read_text())["cursor"] >= head:
+                    break
+                time.sleep(0.02)
+            assert json.loads(checkpoint.read_text())["cursor"] >= head
+            assert not (root/"gone").exists() and not (root/"obsolete").exists()
+            assert json.loads((root/"reused").read_text())["text"] == "new"
+            assert json.loads((root/"next").read_text())["text"] == "still pending"
+            assert json.loads((root/"approval").read_text())["grant"]["status"] == "pending"
+            assert bob.call("agent.pending")["data"]["ids"] == []
+            assert p.poll() is None
+        finally:
+            p.terminate()
+            p.wait(timeout=5)
+
+
+def replay_reassigned_handoff(root):
+    path, mail = root/"a.sock", root/"mail"
+    mail.mkdir(mode=0o700)
+    checkpoint = mail/"checkpoint.json"
+    env = dict(os.environ, TIELINE_SOCKET=str(path), TIELINE_TOKEN="bob")
+    alice, bob = (Client(path, u, "test") for u in ("alice", "bob"))
+    callback = ("import sys,pathlib,json;data=json.load(sys.stdin)['data'];"
+                "pathlib.Path(data['id']).write_text(json.dumps(data))")
+    with serve(path, root/"state"):
+        start = bob.call("agent.snapshot")["data"]
+        checkpoint.write_text(json.dumps(dict(inbox="agent.test.bob.", epoch=start["epoch"], cursor=0)))
+        alice.call("task.update", dict(id="t", files=[], progress="ok", pending_tests=[], revision=0))
+        offer = dict(id="h", task="t", revision=1, to="bob", objective="review")
+        alice.call("handoff", offer)
+        alice.call("handoff.cancel", {"id":"h"})
+        retired = alice.call("maintenance.prune", {"before_ms": time.time_ns() // 1000000,
+                                                   "closed_handoffs": True})
+        assert retired["data"]["handoffs"] == 1
+        alice.call("handoff", dict(offer, to="carol"))
+        alice.call("agent.done", {"id":"next","to":"bob","text":"still pending"})
+        p = sp.Popen([sys.executable, ROOT/"sdk/python/tieline_mailbox.py", "test", "bob", mail,
+                      sys.executable, "-c", callback], cwd=root, env=env)
+        try:
+            await_file(root/"next", p)
+            assert not (root/"h").exists()
+            assert json.loads((root/"next").read_text())["text"] == "still pending"
+        finally:
+            p.terminate()
+            p.wait(timeout=5)
+
+
+def changed_mailbox_filters(root):
+    path, mail = root/"a.sock", root/"mail"
+    env = dict(os.environ, TIELINE_SOCKET=str(path), TIELINE_TOKEN="bob")
+    alice = Client(path, "alice", "test")
+    cmd = [sys.executable, ROOT/"sdk/python/tieline_mailbox.py", "--kinds"]
+    callback = ("import sys,pathlib,json;data=json.load(sys.stdin)['data'];"
+                "pathlib.Path(data['id']).write_text(json.dumps(data))")
+    with serve(path, root/"state"):
+        alice.request_access("bob", "index", "view", "approval", 60000)
+        p = sp.Popen([*cmd, "done", "test", "bob", mail], cwd=root, env=env)
+        try:
+            await_file(mail/"checkpoint.json", p)
+            assert json.loads((mail/"checkpoint.json").read_text())["cursor"] > 0
+        finally:
+            p.terminate()
+            p.wait(timeout=5)
+        # No new events. The newly enabled grant must be found in current state.
+        p = sp.Popen([*cmd, "done,grant", "--allow-from", "alice", "test", "bob", mail,
+                      sys.executable, "-c", callback], cwd=root, env=env)
+        try:
+            await_file(root/"approval", p)
+            assert json.loads((root/"approval").read_text())["grant"]["status"] == "pending"
         finally:
             p.terminate()
             p.wait(timeout=5)
@@ -174,6 +314,36 @@ echo completed
                 assert p.communicate(timeout=5)[0] == b""
 
 
+def interrupted_checkpoint(root):
+    path, state = root/"a.sock", root/"db"
+    alice, bob = (Client(path, u, "test") for u in ("alice", "bob"))
+    with serve(path, state):
+        for i in range(32):
+            alice.call("resource.put", dict(id="r", text="x"*65536, more=i < 31), cursor=i*65536)
+        for i in range(31):
+            alice.ping("bob", f"p{i}")
+        alice.call("agent.question", dict(id="q", to="bob", text="complete?"))
+        # Kill immediately after the 64th synced transaction. Either side of
+        # the checkpoint rename must recover this question and its cursor.
+    with serve(path, state):
+        assert alice.call("resource.info", {"ref":"tieline://test/r"})["data"]["bytes"] == 2*1024*1024
+        stats = bob.call("metrics")["data"]
+        assert stats["capacity"]["answers_reserved"] == 1
+        assert stats["writes"] == 64
+        assert bob.call("agent.snapshot")["data"]["cursor"] == 32
+        bob.call("agent.answer", dict(id="a", to="alice", reply_to="q", text="yes"))
+        alice.call("agent.ack", dict(id="a"))
+        alice.call("maintenance.prune", dict(before_ms=time.time_ns()//1000000, answered=True))
+        for key in ["a", "z"]:
+            alice.call("task.enqueue", {"id":key,"objective":"work"})
+    with serve(path, state):
+        stats = alice.call("metrics", {"sizes": True})["data"]
+        assert stats["capacity"]["answers_reserved"] == 0
+        assert stats["capacity"]["messages"] == 31
+        assert stats["session_json_bytes"] > 2*1024*1024
+        assert bob.call("task.claim", dict(ttl_ms=60000))["data"]["spec"]["id"] == "a"
+
+
 def journal(root):
     path = root/"a.sock"
     state = root/"state"
@@ -181,6 +351,10 @@ def journal(root):
     with serve(path, state):
         for i in range(70):
             alice.call("task.update", dict(id="test", revision=i, files=[], progress=str(i), pending_tests=[]))
+        deadline = time.monotonic() + 5
+        while len((state/"updates.wal").read_text().splitlines()) != 6:
+            assert time.monotonic() < deadline, "checkpoint did not finish"
+            time.sleep(0.01)
         assert json.loads((state/"state.json").read_text())["transaction"] == 64
         assert len((state/"updates.wal").read_text().splitlines()) == 6
         alice.call("task.enqueue", {"id":"next","objective":"next"})
@@ -206,7 +380,9 @@ def journal(root):
 
 
 if __name__ == "__main__":
-    for check in (workspace, mailbox, provider_presets, provider_resume, participant_cli, journal):
+    for check in (workspace, mailbox, replay_pruned, replay_reassigned_handoff,
+                  changed_mailbox_filters, provider_presets,
+                  provider_resume, participant_cli, interrupted_checkpoint, journal):
         with tempfile.TemporaryDirectory() as work:
             check(Path(work))
             print(check.__name__, "ok")

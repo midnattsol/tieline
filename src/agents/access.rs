@@ -27,6 +27,9 @@ pub(super) struct Access {
 }
 
 impl Access {
+    pub(super) fn resource(&self) -> &str {
+        &self.spec.resource
+    }
     fn status(&self, now: u64) -> &str {
         if self.expires_ms <= now && matches!(self.status.as_str(), "active" | "pending" | "policy")
         {
@@ -97,7 +100,7 @@ impl Conversation {
         let p = req.params;
         let now = registry::now();
         match req.op.as_str() {
-            "grant.list" => return Ok(page(&p, self.access_ids(who))),
+            "grant.list" => return Ok(page(&p, self.access_ids(who), self.frame_budget)),
             "grant.check" => {
                 // A resource host supplies its authenticated caller, never a caller's assertion.
                 #[derive(Deserialize)]

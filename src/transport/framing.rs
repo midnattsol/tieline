@@ -1,6 +1,6 @@
 //! Bounded NDJSON framing helpers (single-syscall writes, OOM-safe line reads).
 
-use std::borrow::Cow;
+use std::io;
 use std::io::{BufRead, Write};
 
 use super::TransportError;
@@ -15,9 +15,9 @@ pub fn read_bounded_line<R: BufRead>(
     if !read_into(reader, max_bytes, &mut buf)? {
         return Ok(None);
     }
-    Ok(Some(String::from_utf8(buf).unwrap_or_else(|e| {
-        String::from_utf8_lossy(e.as_bytes()).into_owned()
-    })))
+    Ok(Some(String::from_utf8(buf).map_err(|e| {
+        io::Error::new(io::ErrorKind::InvalidData, e)
+    })?))
 }
 
 // A persistent session alternates reads and writes in the same scratch space.
@@ -42,7 +42,9 @@ fn read_into<R: BufRead>(
             if buf.is_empty() {
                 return Ok(false);
             }
-            break;
+            return Err(
+                io::Error::new(io::ErrorKind::UnexpectedEof, "missing frame terminator").into(),
+            );
         }
         if let Some(nl) = available.iter().position(|&b| b == b'\n') {
             if nl > max_bytes - buf.len() {
@@ -69,14 +71,13 @@ pub(super) fn read_line<'a, R: BufRead>(
     reader: &mut R,
     max_bytes: usize,
     buf: &'a mut Vec<u8>,
-) -> Result<Option<Cow<'a, str>>, TransportError> {
+) -> Result<Option<&'a str>, TransportError> {
     if !read_into(reader, max_bytes, buf)? {
         return Ok(None);
     }
-    Ok(Some(match std::str::from_utf8(buf) {
-        Ok(s) => Cow::Borrowed(s),
-        Err(_) => String::from_utf8_lossy(buf),
-    }))
+    Ok(Some(std::str::from_utf8(buf).map_err(|e| {
+        io::Error::new(io::ErrorKind::InvalidData, e)
+    })?))
 }
 
 pub(super) fn encode<T: serde::Serialize>(buf: &mut Vec<u8>, value: &T) -> serde_json::Result<()> {
@@ -140,7 +141,7 @@ mod tests {
         let mut reader = BufReader::with_capacity(2, &b"abc\r\n\xff\nx"[..]);
         assert!(matches!(
             read_line(&mut reader, 4, &mut buf).unwrap(),
-            Some(Cow::Borrowed("abc"))
+            Some("abc")
         ));
         assert!(buf.capacity() <= super::super::DEFAULT_MAX_LINE_BYTES);
         let mut out = Vec::new();
@@ -151,8 +152,8 @@ mod tests {
         assert!(out.is_empty());
         write_using(&mut out, &"a", 3, &mut buf).unwrap();
         assert_eq!(out, b"\"a\"\n");
-        assert_eq!(read_line(&mut reader, 1, &mut buf).unwrap().unwrap(), "�");
-        assert_eq!(read_line(&mut reader, 1, &mut buf).unwrap().unwrap(), "x");
+        assert!(read_line(&mut reader, 1, &mut buf).is_err());
+        assert!(read_line(&mut reader, 1, &mut buf).is_err());
         assert!(read_line(&mut reader, 1, &mut buf).unwrap().is_none());
     }
 }

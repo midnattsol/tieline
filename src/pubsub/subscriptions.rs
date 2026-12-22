@@ -30,6 +30,7 @@ impl EventBus {
             return None;
         }
         entries.push(Arc::new(SubscriberEntry {
+            active: Arc::new(AtomicBool::new(true)),
             queue,
             auth,
             id,
@@ -44,6 +45,7 @@ impl EventBus {
 
     // The transport holds this session's writer until the acknowledgement and
     // snapshot are flushed. Publishers only hold history while selecting targets.
+    #[cfg(any(unix, windows))]
     pub(crate) fn register(
         &self,
         sender: &EventSender,
@@ -62,14 +64,18 @@ impl EventBus {
         let mut data = serde_json::json!({});
         if let Some(h) = history.as_ref() {
             if epoch.is_some_and(|e| e.as_str() != Some(&h.epoch)) {
-                return Err(Response::err(ErrorCode::InvalidRequest, "stream reset"));
+                return Err(Response::resume_error("stream reset", "stream_reset"));
             }
             let end = self.inner.next_seq.load(Ordering::Relaxed) - 1;
             let start = req.cursor.unwrap_or(end);
             if start > end || start < end - h.events.len() as u64 {
-                return Err(Response::err(
-                    ErrorCode::InvalidRequest,
+                return Err(Response::resume_error(
                     "cursor outside retained history",
+                    if start > end {
+                        "cursor_future"
+                    } else {
+                        "cursor_expired"
+                    },
                 ));
             }
             if req.cursor.is_some() && self.has_active_for(sender) {
@@ -107,7 +113,13 @@ impl EventBus {
     pub(super) fn remove_matching(&self, matches: impl Fn(&SubscriberEntry) -> bool) -> usize {
         let mut entries = self.entries();
         let before = entries.len();
-        entries.retain(|e| !matches(e));
+        entries.retain(|e| {
+            if !matches(e) {
+                return true;
+            }
+            e.active.store(false, Ordering::Release);
+            false
+        });
         before - entries.len()
     }
 
@@ -130,6 +142,7 @@ impl EventBus {
         self.remove_matching(|e| e.id == id) > 0
     }
 
+    #[cfg(any(unix, windows))]
     pub(crate) fn unsubscribe_for_sender(&self, sender: &EventSender, id: u64) -> bool {
         self.remove_matching(|e| e.id == id && e.sender.same_session(sender)) > 0
     }
@@ -140,6 +153,7 @@ impl EventBus {
     }
 
     /// Returns `true` if `sender` currently holds at least one active subscription.
+    #[cfg(any(unix, windows))]
     pub(crate) fn has_active_for(&self, sender: &EventSender) -> bool {
         let entries = self.entries();
         entries

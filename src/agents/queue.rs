@@ -37,6 +37,8 @@ pub(super) struct Job {
     ready_at: u64,
     detail: String,
     finished: u64,
+    #[serde(default)]
+    order: u64,
 }
 
 impl Job {
@@ -179,6 +181,7 @@ impl Conversation {
             ready_at: 0,
             detail: String::new(),
             finished: 0,
+            order: self.trace.next + 1,
         };
         let mut task = (
             who.agent.clone(),
@@ -250,7 +253,7 @@ impl Conversation {
                         .iter()
                         .all(|c| caps.is_some_and(|a| a.capabilities.contains(c)))
             })
-            .max_by_key(|(_, j)| j.spec.priority)
+            .max_by_key(|(_, j)| (j.spec.priority, std::cmp::Reverse(j.order)))
             .map(|(id, _)| id.clone())
             .ok_or_else(missing)?;
         self.fence = self.fence.checked_add(1).ok_or_else(full)?;
@@ -285,6 +288,7 @@ impl Conversation {
                         .iter()
                         .filter(|(_, job)| p.get("status").is_none_or(|s| s == &job.state))
                         .map(|(id, _)| id.as_str()),
+                    self.frame_budget,
                 ));
             }
             _ => {}
@@ -296,7 +300,11 @@ impl Conversation {
         let job = self.jobs.get_mut(id).ok_or_else(missing)?;
         let time = now();
         let detail = p["detail"].as_str().unwrap_or("");
-        if detail.len() > 8192 {
+        if detail.len() > 8192
+            || (!detail.is_empty()
+                && crate::protocol::size::serialized_len(&(&job.spec, detail)).unwrap()
+                    > self.frame_budget)
+        {
             return Err(invalid("detail too long"));
         }
         if req.op == "task.retry" {
@@ -305,6 +313,7 @@ impl Conversation {
             }
             job.state = "queued".into();
             job.attempt = 0;
+            job.order = self.trace.next + 1;
             job.worker = None;
             job.finished = 0;
         } else {

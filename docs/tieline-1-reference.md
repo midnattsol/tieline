@@ -7,11 +7,24 @@
 ### 11.1 Transport-Level Same-User Enforcement
 
 1. **Unix**:
-   - When creating a new socket parent directory (or when the parent directory is owned by `geteuid()` and does not have the sticky bit `01000` set), the Server MUST set directory permissions to `0700`. Shared sticky directories such as `/tmp` MUST NOT have their permissions altered.
+   - Create missing socket directories with mode `0700`. Preserve existing modes. The Rust implementation accepts an owned directory without world write permission, or a sticky directory. Prefer a private parent. Tieline coordinates bind, replacement of owned aliases and cleanup with advisory directory locks. Other programs can ignore those locks.
    - Immediately after `bind(2)`, the Server MUST set socket file permissions to `0600`. If setting permissions fails, the Server MUST unlink the socket and fail closed.
    - On every accepted connection, the Server MUST verify the peer's kernel UID via `SO_PEERCRED` (Linux) or `getpeereid` (macOS/BSD; with `LOCAL_PEERPID` on macOS). If `peer.uid != geteuid()`, the Server MUST send `error.code = "denied"` and close the connection.
 2. **Windows**:
    - Named Pipes MUST be created with `PIPE_REJECT_REMOTE_CLIENTS` so remote SMB clients are rejected by the OS kernel.
+
+| Transport | Peer identity used by Tieline | Discovery and lifecycle |
+| --- | --- | --- |
+| Linux | UID and PID via `SO_PEERCRED` | Owned filesystem sockets. A peer can half-close its write side after sending a full request. |
+| macOS | UID via `getpeereid`, PID when available | Owned filesystem sockets. Keep both directions open. The disconnect probe treats EOF as cancellation. |
+| FreeBSD, NetBSD, OpenBSD | UID via `getpeereid`, no PID | Owned filesystem sockets. Use full duplex. |
+| Windows | Pipe client PID. `PeerCred.uid` is a placeholder zero. | Local `tieline-<tool>-<pid>` pipes. First-instance creation happens during bind. Overlapped reads and writes support deadlines and shutdown. |
+
+Use the platform's access controls and application credentials. The Windows
+transport uses the default pipe ACL and does not check for a matching user.
+Windows waits for completion after [CancelIoEx](https://learn.microsoft.com/en-us/windows/win32/api/ioapiset/nf-ioapiset-cancelioex)
+before releasing the operation and its buffers. On other Unix targets check
+credential support before relying on peer identity.
 
 ### 11.2 Per-Resource Capability Grants (`GrantTable`)
 
@@ -28,7 +41,7 @@ Each `Grant` specifies:
 | `scope` | `CapabilityScope` | `"none"`, `"read_only"`, or `"read_write"`. |
 | `expires_at_unix` | `Option<u64>` | Optional Unix epoch expiration in seconds. Active strictly while `now_unix < expires_at_unix`. |
 | `token` | `Option<string>` | Optional bearer secret. MUST be compared in **constant time** against `Request.token`. |
-| `allowed_pid` | `Option<u32>` | Optional kernel-verified peer PID. If set, the check MUST **fail closed** (`denied`) whenever `PeerCred.pid` is unavailable (`None`, e.g., on Windows or BSDs without `LOCAL_PEERPID`) or does not equal `allowed_pid`. |
+| `allowed_pid` | `Option<u32>` | If set, deny when the kernel PID is missing or differs from the configured value. |
 
 Evaluation rules:
 1. A Server MAY hold both single-resource grants (`set`/`revoke`) and isolated named grants keyed by a `grant_id` (`insert_grant`/`revoke_grant`) so multiple concurrent agent sessions can hold independent TTL/token/PID-bound grants on the same resource without interfering with one another.
@@ -58,12 +71,19 @@ loss, including restart. Expired entries are reclaimed lazily.
 
 A Hub MAY pool idle persistent `Session` connections per socket path, removing a `Session` from the pool for the duration of a call so concurrent callers to the same service never interleave frames on one socket.
 
+Only valid manifests enter the catalog. A failed re-registration retires the
+previous route. A completed call can only return its stream to the catalog
+revision that supplied its route. A change during authorization or before
+reconnect can return `busy`. All attempts share the original monotonic deadline,
+including authorization, connection setup and intermediate events. Application
+callbacks are synchronous and must return promptly.
+
 When a pooled `Session` fails during a call, the Hub MUST classify the failure conservatively:
 
 1. **Before-send failure** (writing the `Request` to a stale cached socket fails cleanly before transmission, e.g., `EPIPE` / `ECONNRESET` on an already-closed peer):
    - The Hub MUST discard the stale session, open a fresh connection, and execute the request once — even for non-idempotent `write` / `destructive` operations.
 2. **After-send or ambiguous failure** (the `Request` was transmitted, or delivery is uncertain — including partial writes, write timeouts, or any post-send read/EOF/timeout error):
-   - If the operation is retryable (`"describe"`, `"ping"`, effective `OpEffect == "read_only"`, or `OpSpec.idempotent == true`), the Hub MAY open a fresh connection and retry once.
+   - The Hub MAY retry once for effective `read_only` or `idempotent: true` operations. Only undeclared `describe` and `ping` receive a read-only fallback. A manifest entry always takes precedence.
    - If the operation is **not** retryable (`propose`, `write`, or `destructive` with `idempotent == false`), the Hub **MUST NOT** retry under any ambiguity; it MUST return an error `Response` (`timeout` or `internal`) so side effects are never duplicated.
 
 ### 12.2 Per-Socket Bearer Tokens
@@ -91,7 +111,7 @@ Instead of exposing one MCP tool per underlying operation, the bridge projects a
 
 | MCP Tool Name | `annotations.readOnlyHint` | Allowed Operations |
 | :--- | :---: | :--- |
-| `tieline_read` | `true` | **Fail-closed**: only `service="hub"` (`"list"` \| `"refresh"`), `"describe"`, `"ping"`, or ops explicitly present in the target service's `Manifest` with `!spec.is_write()`. Unknown ops and write/propose/destructive ops MUST be rejected with `error.code = "denied"`. |
+| `tieline_read` | `true` | `hub.list`, `hub.refresh`, declared reads, or undeclared `describe` and `ping`. Reject all other operations with `denied`. |
 | `tieline_write` | `false` | State-mutating / proposal ops (`propose`, `write`, `destructive`) on any non-`"hub"` service. `service="hub"` MUST be rejected with `invalid_request`. |
 | `tieline_call` *(optional, disabled by default)* | *(none)* | Legacy unified tool; disabled unless explicitly enabled via configuration. |
 
@@ -100,16 +120,29 @@ All tools share the same compact input schema:
 - Required: `service` (`string`), `op` (`string`)
 - Optional: `idempotency_key` (`string`), `params` (`object`), `cursor` (`integer`), `max_bytes` (`integer`), `timeout_ms` (`integer`, clamped to `600000`)
 
-The Hub's combined `compact_instructions()` SHOULD be embedded in both `initialize.result.instructions` and the tool descriptions returned by `tools/list`.
+Use `Hub::with_pinned_only()` to restrict the catalog to known socket paths,
+including during refresh. The host still needs to authorize service calls.
+`initialize` lists service IDs. Each tool description includes only its own
+operation names and effects, using up to 8192 bytes for its catalog. Identifiers
+outside the supported character or length limits may be omitted. Query
+`describe` for schemas and summaries. Treat metadata, including workspace
+names, as untrusted data and keep it separate from host instructions.
 
 ### 13.2 `hub` Meta-Service
 
 Calls with `service = "hub"` via `tieline_read`:
-- `op = "list"`: returns currently discovered services (`id`, `tool`, `pid`, `workspace`) and updated `instructions`.
-- `op = "refresh"`: rescans discovery endpoints and returns the refreshed list and `instructions`.
+- `list` returns `id`, `tool`, `pid` and `workspace` for cached services. The service entries have a shared 32 KiB budget. Check `truncated` before assuming the list is complete.
+- `refresh` rescans the configured endpoints and returns the same list format.
 - Any other op on `"hub"` MUST be denied.
 
 ### 13.3 Progress & Cancellation Bridging
+
+The stdio bridge has four workers with eight queued requests each. It preserves
+submission order for a given service name while allowing other services to
+progress. Full queues return `busy`. A duplicate active tool request ID yields
+JSON-RPC `-32600` with a null ID. Repeated cancellation notifications coalesce.
+An oversized input ends the reader after one error. Authorization callbacks
+are serialized and should return promptly.
 
 1. **Progress**: When a `tools/call` request includes `params._meta.progressToken`, the bridge SHOULD forward incoming `tieline/1` `"heartbeat"` and `"progress"` `Event` frames as MCP `notifications/progress` JSON-RPC notifications.
 2. **Cancellation**: When the MCP client sends `notifications/cancelled` with `params.requestId`, the bridge SHOULD mark the corresponding in-flight call cancelled and dispatch out-of-band `tieline/1` `"cancel"` calls (with short retries while the call is still active) to the target service socket.
@@ -122,7 +155,8 @@ Calls with `service = "hub"` via `tieline_read`:
 | Parameter | Reference Default | Minimum / Clamp |
 | :--- | :--- | :--- |
 | `DEFAULT_MAX_LINE_BYTES` | `262,144` bytes (256 KiB) | `1,024` bytes |
-| `DEFAULT_MAX_CONCURRENT_CLIENTS` | `16` | `1` |
+| `DEFAULT_MAX_CONCURRENT_CLIENTS` | `16` ordinary clients | `1` plus one bounded cancellation slot |
+| Coordination frame floor | `4,096` bytes | Includes a 2048-byte reserve. The catalog and ID lists support paging. |
 | `DEFAULT_MAX_SUBSCRIBERS` | `64` | `1` |
 | `DEFAULT_PUBLISH_TIMEOUT` | `1,000 ms` (1 s) | `1 ms` |
 | `ServerConfig.io_timeout` | `35 s` | — |
@@ -136,7 +170,7 @@ Calls with `service = "hub"` via `tieline_read`:
 
 ## 15. Security Considerations
 
-1. **Local privilege boundary**: `tieline/1` assumes same-UID trust at the OS socket layer. Processes running under the same OS user account can connect unless the Server also enforces `GrantTable` bearer tokens and/or `allowed_pid` bindings.
+1. Use the platform checks in §11.1. Enforce application grants wherever processes with access to the local endpoint have different privileges.
 2. **Secret handling**: Bearer tokens SHOULD be high-entropy random strings (at least 128 bits), transmitted only over `0600` local sockets or local-only Named Pipes, compared in constant time, and never logged.
 3. **Symlink & shared-directory attacks**: Servers MUST NOT `chmod` shared sticky directories (like `/tmp`), and stale-socket pruners MUST use `lstat` (non-following) and verify `S_IFSOCK` + `uid == geteuid()` + `ESRCH` before unlinking.
 4. **Denial of service**: Bounded line reads (`max_line_bytes`), bounded concurrency (`max_concurrent_clients`), bounded subscriber counts (`max_subscribers`), bounded publish write timeouts (`publish_timeout`), and bounded total call deadlines (`MAX_CALL_TIMEOUT`) protect servers and clients against memory exhaustion, thread exhaustion, and slow-consumer stalls.

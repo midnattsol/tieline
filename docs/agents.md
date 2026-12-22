@@ -27,9 +27,15 @@ fn start(
 ```
 
 This retains the last 512 notifications across all inboxes and up to 4096
-messages and 4096 tasks per session. Choose limits for your expected payload
+active messages and 4096 tasks per session. The [archive](operations.md#retention)
+has its own limit of 4096 messages and 16 MiB of text. Choose limits for your expected payload
 sizes. The service returns `busy` at capacity and retains existing records,
-including deduplication keys, until pruning or disposal of the store. Reserve room for answers.
+including deduplication keys, until pruning or disposal of the store. A new
+question requires two free slots. One stays reserved for its answer until
+the recipient answers. The coordinator needs at least 4096 frame bytes,
+including 2048 bytes reserved for metadata. Small frames use forward pages
+for [`describe`](tieline-1.md#7-self-describing-manifest-describe) and shorter
+ID lists. Use the SDK `describe` helper to get all operations.
 This `bind` variant keeps state in memory. For durable operation, use
 `agents::bind_persistent(config, 512, 4096, directory, authenticate)`
 with the `persistence` feature. Keep the resolver's set of sessions bounded and use a separate
@@ -70,6 +76,10 @@ of message IDs.
   to the sender. A socket write alone never sets `delivered`.
 - Only the addressed identity can answer a question, once, back to its author.
   Answering also confirms delivery. The answer has its own receipt.
+- Get the message's `generation` from its event or `agent.get`. Pass it to
+  `agent.ack` as `generation` or to `agent.answer` as `reply_generation`.
+  A stale generation returns `not_found` even if the ID has been reused.
+  These checks are optional for compatibility. Avoid recycling IDs.
 - Repeating the same send with the same ID returns the current receipt without
   another event. Conflicting reuse within the session fails. Use unique IDs.
 - `agent.get` returns the message and current receipt to either participant.
@@ -78,7 +88,8 @@ of message IDs.
 - `agent.pending` lists incoming unacknowledged messages and all unanswered
   questions, including acknowledged questions. It and `task.list` return
   `data.ids` in lexical order, up to 100 at once. Pass the last ID as `after`
-  to continue.
+  when `data.more` is true or the list contains 100 IDs. This also applies
+  to `handoff.pending`, `task.queue`, `grant.list` and the names in `agent.find`.
 
 ## Subscribe and recover
 
@@ -96,7 +107,9 @@ Follow the [replay contract](tieline-1.md#1011-ordered-replay).
 On first use or after eviction, subscribe live without a cursor, save the
 returned epoch and head, and reconcile `agent.pending` and outstanding
 `agent.get` calls before checkpointing that head. Deduplicate overlapping
-notifications by ID and kind. Check current status before acting on old questions.
+notifications by ID, kind and generation. Check current status before acting on old questions.
+If a historical record disappeared after pruning, take a fresh snapshot and
+process current pending records before saving its watermark.
 After a restart of a memory-only service, restore any externally saved state.
 For durable services, resume from the last processed sequence and epoch.
 
@@ -165,17 +178,20 @@ code 1. For a resumed subscription append the sequence and epoch to `listen`.
 `agent.snapshot` returns the current `epoch`, `cursor` and the first page of
 incoming `messages`, pending `handoffs` and shared `tasks` as IDs. Open a
 subscription from that cursor and epoch. Include both topics to observe changes
-to tasks. Fetch records by ID. If an array contains 100 IDs, continue its list
-operation with the last ID as `after`. Keep the initial watermark while paging.
+to tasks. Fetch records by ID. Check `data.more.messages`, `data.more.handoffs`
+and `data.more.tasks` independently. When a flag is true or an array contains
+100 IDs, continue the corresponding list with its last ID as `after`. The
+`more` object is optional. Keep the initial watermark while paging.
 Apply overlapping notifications idempotently. Reconcile sent questions by
 their saved IDs. A cursor outside the retained window requires another snapshot.
 
 The CLI keeps 512 notifications globally and at most 4096 records per collection
-per session. A sender can hold up to 2048 messages under these defaults.
-The single writer syncs each transaction to `updates.wal` or to a checkpoint.
-Recovery loads `state.json` and replays completed transactions. The service
-compacts on startup, every 64 transactions and on the next write after the
-journal exceeds 4 MiB. A malformed complete record stops startup. A failed
+per session. The normal sender limit is 2048 messages under these defaults.
+Replies can consume reserved slots even at the sender limit.
+The single writer syncs each transaction to `updates.wal` before acknowledging it.
+Recovery loads `state.json` and replays completed transactions. Startup compacts
+the store. During operation a background worker checkpoints synced journal
+prefixes. A malformed complete record stops startup. A failed
 commit stops application requests until restart. Check the last saved state
 after an ambiguous failure. Use a private local filesystem with locking and
 atomic rename. Back up the entire stopped directory. Both files contain
@@ -201,11 +217,23 @@ requests. The recipient fetches the context and accepts the offer.
 Only `id`, `task`, `revision`, `to` and `objective` are required for an offer
 along with the session. Optional `params.cursor` records a source position for
 the recipient. Task files and pending tests remain available via `task.get`.
-Only the two participants can inspect an offer. The recipient can use
+Omitting `completed`, `decisions` or `pending` copies that list from the
+current notes into the proposal. Pass `[]` to clear one. Always name the
+references you intend to share. Review the effective proposal in `handoff.get`.
+On acceptance the new owner's notes contain only the offered objective,
+these three lists and the explicit references. Save any other notes you
+need before handing off. Private history and blockers are discarded.
+
+Only the two participants can inspect an offer. A `handoff.get` from a
+different participant in the same session returns `denied` with
+`data.reason` set to `not_participant`. The mailbox can then reconcile a
+reassigned ID while still surfacing a loss of session access. The recipient can use
 `handoff.pending` or `handoff.decline`. The owner can use `handoff.cancel`.
 Acceptance rechecks the owner and revision and increments the revision once.
-An intervening update invalidates the offer. Repeating an identical offer or
-decision returns its record without transferring the task again.
+An intervening update makes the offer `stale` in reads and retries and
+removes it from the pending list. Supply the returned `generation` when
+getting, accepting, declining or cancelling an offer to guard against ID
+reuse. Repeating the same decision returns the existing record.
 
 Resources are UTF-8 strings. The first `resource.put` sets the summary and
 reader list. Set `more:true` for a partial upload. Send the next chunk under
@@ -215,6 +243,7 @@ Both participants must be able to read each sealed reference when the handoff is
 `resource.info` returns metadata. `resource.read` returns a forward slice,
 the next byte cursor and `data.more`. Use a budget large enough for the next
 Unicode character. The default is 4096 bytes and the maximum is 32768 bytes.
+The frame budget may further reduce a page to allow for JSON escaping.
 The resource limit is 8 MiB per author and 16 MiB total per session.
 
 ## Capabilities, leases and waits
@@ -236,9 +265,11 @@ The resource limit is 8 MiB per author and 16 MiB total per session.
   for renewal and release. A new acquisition gets a fresh number. Check
   `lease.get` before editing. Participants must agree on exact resource names.
   Leases are cooperative. The server emits `lease.changed` and `lease.free`
-  on the session topic. Completion and accepted transfer release the previous
-  owner's leases matching the task's listed files. The successor must acquire
-  its own leases. Unreleased leases expire even after a client crash.
+  on the session topic. To release a lease on task completion or accepted
+  transfer, include `"task":"parser"` in `lease.acquire`. The caller must own
+  the active manual task and the file must be listed when acquiring it.
+  Only acquisitions linked to that task are released. Omitting `task`
+  creates an independent lease. A successor acquires its own leases.
 - `wait` accepts 1–32 alternatives. Event conditions start at the current head
   unless a top-level cursor is supplied. Include `params.epoch` on resume.
   Event matches use sequence order, followed by currently true state conditions

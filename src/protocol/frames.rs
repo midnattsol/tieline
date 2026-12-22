@@ -158,7 +158,7 @@ pub struct Response {
     pub id: Option<u64>,
     /// `true` on success, `false` when [`Self::error`] is set.
     pub ok: bool,
-    /// Operation result payload on success.
+    /// Operation result on success, or optional machine-readable error details.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<Value>,
     /// Error details when `ok == false`.
@@ -210,6 +210,21 @@ impl Response {
             cursor: None,
             truncated: None,
         }
+    }
+
+    #[cfg(any(unix, windows, feature = "agents"))]
+    pub(crate) fn resume_error(message: &str, reason: &str) -> Self {
+        let mut response = Self::err(ErrorCode::InvalidRequest, message);
+        response.data = Some(serde_json::json!({"reason":reason}));
+        response
+    }
+
+    /// Structured reason for an error, when the peer supplies one.
+    pub fn error_reason(&self) -> Option<&str> {
+        if self.ok {
+            return None;
+        }
+        self.data.as_ref()?.get("reason")?.as_str()
     }
 
     /// Sets the echoed request correlation ID.

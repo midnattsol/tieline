@@ -1,6 +1,7 @@
 use super::*;
 
 pub(super) struct Delivery {
+    pub(super) active: Arc<AtomicBool>,
     pub(super) event: Arc<Event>,
     // Live subscribers share the wire bytes. History retains only the event.
     pub(super) encoded: Option<Arc<OnceLock<Vec<u8>>>>,
@@ -55,6 +56,7 @@ impl EventBus {
                 while rx.recv().is_ok() {
                     let Delivery {
                         event,
+                        active,
                         encoded,
                         auth,
                         ..
@@ -63,10 +65,18 @@ impl EventBus {
                         break;
                     };
                     let bus = EventBus { inner };
+                    if !active.load(Ordering::Acquire) {
+                        continue;
+                    }
                     if !bus.allowed(&auth)
                         || (bus.accepts(&auth, &event)
                             && sender
-                                .send_published(&event, bus.publish_timeout(), encoded.as_deref())
+                                .send_published(
+                                    &event,
+                                    bus.publish_timeout(),
+                                    encoded.as_deref(),
+                                    &active,
+                                )
                                 .is_err())
                     {
                         sender.disconnect();

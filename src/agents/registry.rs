@@ -12,6 +12,8 @@ pub(super) fn now() -> u64 {
 pub(super) struct Lease {
     pub(super) owner: String,
     fence: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) task: Option<String>,
     pub(super) expires_ms: u64,
 }
 
@@ -40,20 +42,21 @@ impl Conversation {
                 None => Vec::new(),
             };
             let status = p["status"].as_str();
-            let after = p["after"].as_str().unwrap_or("");
-            let agents: Vec<_> = self
+            let matches = self
                 .agents
                 .iter()
-                .filter(|(name, a)| {
-                    name.as_str() > after
-                        && a.expires_ms > time
+                .filter(|(_, a)| {
+                    a.expires_ms > time
                         && status.is_none_or(|s| a.status == s)
                         && filter.iter().all(|c| a.capabilities.contains(c))
                 })
-                .take(100)
-                .map(|(name, _)| name)
-                .collect();
-            return Ok(json!({"agents":agents}));
+                .map(|(name, _)| name.as_str());
+            let (agents, more) = id_page(&p, matches, self.frame_budget);
+            return Ok(if more {
+                json!({"agents":agents,"more":true})
+            } else {
+                json!({"agents":agents})
+            });
         }
         if req.op == "agent.info" {
             let name = p["name"].as_str().ok_or_else(missing)?;
@@ -106,6 +109,20 @@ impl Conversation {
         let time = now();
         if req.op == "lease.acquire" {
             let expires_ms = expiry(p)?;
+            let task = if let Some(value) = p.get("task") {
+                let id = value.as_str().ok_or_else(|| invalid("invalid task"))?;
+                let (owner, t) = self.tasks.get(id).ok_or_else(missing)?;
+                if owner != &who.agent
+                    || self.jobs.contains_key(id)
+                    || t.status.as_deref() == Some("done")
+                    || !t.files.iter().any(|f| f == name)
+                {
+                    return Err(denied());
+                }
+                Some(id.to_owned())
+            } else {
+                None
+            };
             if self.leases.get(name).is_some_and(|l| l.expires_ms > time) {
                 return Err(Response::err(ErrorCode::Busy, "already leased"));
             }
@@ -126,6 +143,7 @@ impl Conversation {
                 }
             });
             let l = Lease {
+                task,
                 owner: who.agent.clone(),
                 fence: self.fence,
                 expires_ms,
@@ -174,6 +192,24 @@ impl Conversation {
     }
 }
 
+// The connection handler owns this guard. Releasing the last handler waits
+// for any expiration commit so the next process can take the writer lock.
+pub(super) struct Timer {
+    stopped: Arc<std::sync::atomic::AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Timer {
+    fn drop(&mut self) {
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            worker.thread().unpark();
+            let _ = worker.join();
+        }
+    }
+}
+
 impl Runtime {
     pub(super) fn wake_timer(&self) {
         if let Some(timer) = self.timer.get() {
@@ -181,14 +217,20 @@ impl Runtime {
         }
     }
 
-    pub(super) fn start_timer(self: &Arc<Self>) -> std::io::Result<()> {
-        let weak = Arc::downgrade(self);
+    pub(super) fn start_timer(self: &Arc<Self>) -> std::io::Result<Timer> {
+        let runtime = self.clone();
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = stopped.clone();
         let thread = std::thread::Builder::new()
             .name("tieline-leases".into())
             .spawn(move || {
-                while let Some(runtime) = weak.upgrade() {
+                // Start expiration only once binding has succeeded.
+                std::thread::park();
+                while !stop.load(std::sync::atomic::Ordering::Acquire) {
                     let next = runtime.expire();
-                    drop(runtime);
+                    if stop.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
                     if let Some(delay) = next {
                         std::thread::park_timeout(std::time::Duration::from_millis(delay));
                     } else {
@@ -197,13 +239,16 @@ impl Runtime {
                 }
             })?;
         let _ = self.timer.set(thread.thread().clone());
-        Ok(())
+        Ok(Timer {
+            stopped,
+            worker: Some(thread),
+        })
     }
 
     fn expire(&self) -> Option<u64> {
         let _write = self.writes.lock().unwrap();
         let mut state = self.state.lock().unwrap();
-        if state.failed {
+        if self.failed(&state) {
             return None;
         }
         let time = now();
@@ -234,12 +279,6 @@ impl Runtime {
     }
 }
 
-impl Drop for Runtime {
-    fn drop(&mut self) {
-        self.wake_timer();
-    }
-}
-
 pub(super) fn release_files(
     leases: &mut Records<String, Lease>,
     task: &Task,
@@ -247,16 +286,17 @@ pub(super) fn release_files(
     session: &str,
     out: &mut Vec<Event>,
 ) {
-    for file in &task.files {
-        if let Some(l) = leases.get(file)
-            && l.owner == owner
-        {
-            out.push(change(
-                session,
-                "lease.free",
-                json!({"resource":file,"fence":l.fence}),
-            ));
-            leases.remove(file);
+    // The association lives on this acquisition only. A later acquisition
+    // of the same path by the same participant has an independent lifetime.
+    leases.retain(|file, l| {
+        if l.owner != owner || l.task.as_deref() != Some(task.id.as_str()) {
+            return true;
         }
-    }
+        out.push(change(
+            session,
+            "lease.free",
+            json!({"resource":file,"fence":l.fence}),
+        ));
+        false
+    });
 }

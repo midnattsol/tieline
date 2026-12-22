@@ -51,23 +51,64 @@ impl EventBus {
             }
             h.events.push_back(event.clone());
         }
-        let targets: Vec<Arc<SubscriberEntry>> = {
-            let mut entries = self.entries();
-            entries.retain(|e| !e.sender.is_closed());
-            let mut matching = Vec::new();
-            for entry in entries.iter() {
-                if entry
-                    .topics
-                    .iter()
-                    .any(|pat| topic_matches(pat, &event.event))
-                {
-                    matching.push(entry.clone());
-                }
-            }
-            matching
-        };
-
+        let targets = self.targets(&event);
         drop(history);
+        self.deliver(event, targets, latest, false)
+    }
+
+    fn targets(&self, event: &Event) -> Vec<Arc<SubscriberEntry>> {
+        let mut entries = self.entries();
+        entries.retain(|e| !e.sender.is_closed());
+        entries
+            .iter()
+            .filter(|e| e.topics.iter().any(|pat| topic_matches(pat, &event.event)))
+            .cloned()
+            .collect()
+    }
+
+    // Only the coordinator writes this bus. Its write guard spans both
+    // stages. Commit all replay positions together, snapshot subscribers,
+    // then release coordinator state before callbacks or socket writes.
+    #[cfg(feature = "agents")]
+    pub(crate) fn stage_commit(&self, changes: Vec<Event>) -> impl FnOnce() + '_ {
+        let mut history = self.inner.history.as_ref().map(|h| h.lock().unwrap());
+        let events: Vec<_> = changes.into_iter().map(Arc::new).collect();
+        if let Some(h) = history.as_mut() {
+            for event in &events {
+                let seq = event.seq.expect("committed sequence");
+                debug_assert_eq!(seq, self.inner.next_seq.load(Ordering::Relaxed));
+                self.inner.next_seq.store(seq + 1, Ordering::Relaxed);
+                if h.events.len() == h.capacity {
+                    h.events.pop_front();
+                }
+                h.events.push_back(event.clone());
+            }
+        }
+        let subscribers = if events.is_empty() {
+            vec![]
+        } else {
+            self.entries().clone()
+        };
+        drop(history);
+        move || {
+            for event in events {
+                let targets = subscribers
+                    .iter()
+                    .filter(|e| e.topics.iter().any(|p| topic_matches(p, &event.event)))
+                    .cloned()
+                    .collect();
+                self.deliver(event, targets, None, true);
+            }
+        }
+    }
+
+    fn deliver(
+        &self,
+        event: Arc<Event>,
+        targets: Vec<Arc<SubscriberEntry>>,
+        latest: Option<Arc<str>>,
+        managed: bool,
+    ) -> usize {
         let publish_timeout = self.publish_timeout();
         let mut delivered: Vec<&EventSender> = Vec::with_capacity(targets.len());
         let mut had_failure = false;
@@ -76,15 +117,21 @@ impl EventBus {
         let encoded = (targets.len() > 1).then(|| Arc::new(OnceLock::new()));
         for entry in &targets {
             let sender = &entry.sender;
-            if delivered.iter().any(|s| s.same_session(sender)) {
+            if !entry.active.load(Ordering::Acquire)
+                || delivered.iter().any(|s| s.same_session(sender))
+            {
                 continue;
             }
-            let accepted = if !self.allowed(&entry.auth) {
+            // The coordinator owns its queue and has no event filter. Keep
+            // host authorization on the delivery thread, outside write locks.
+            let defer = managed && entry.queue.is_some();
+            let accepted = if !defer && !self.allowed(&entry.auth) {
                 false
-            } else if !self.accepts(&entry.auth, &event) {
+            } else if !defer && !self.accepts(&entry.auth, &event) {
                 continue;
             } else if let Some(queue) = &entry.queue {
                 queue.push(Delivery {
+                    active: entry.active.clone(),
                     event: event.clone(),
                     encoded: encoded.clone(),
                     auth: entry.auth.clone(),
@@ -92,7 +139,7 @@ impl EventBus {
                 })
             } else {
                 sender
-                    .send_published(&event, publish_timeout, encoded.as_deref())
+                    .send_published(&event, publish_timeout, encoded.as_deref(), &entry.active)
                     .is_ok()
             };
             if accepted {

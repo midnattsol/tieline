@@ -7,7 +7,12 @@ fn handoff_checks_revision_and_recipient() {
     let mut offer = json!({"id":"h","task":"t","to":"b","revision":1,"objective":"ship","decisions":["no dependencies"]});
     f.call("a", "handoff", offer.clone());
     let id = json!({"id":"h"});
-    assert_eq!(f.fail("c", "handoff.get", id.clone()), ErrorCode::Denied);
+    let unrelated = f.send(f.request("c", "handoff.get", id.clone()));
+    assert_eq!(unrelated.error_reason(), Some("not_participant"));
+    assert_eq!(unrelated.error.unwrap().code, ErrorCode::Denied);
+    let other_session = f.send(f.request("stranger", "handoff.get", id.clone()));
+    assert_eq!(other_session.error_reason(), None);
+    assert_eq!(other_session.error.unwrap().code, ErrorCode::Denied);
     assert_eq!(f.fail("a", "handoff.accept", id.clone()), ErrorCode::Denied);
     assert_eq!(
         f.call("b", "agent.snapshot", json!({}))["handoffs"],
@@ -25,7 +30,7 @@ fn handoff_checks_revision_and_recipient() {
     f.call(
         "a",
         "lease.acquire",
-        json!({"resource":"parser.rs","ttl_ms":10000}),
+        json!({"resource":"parser.rs","ttl_ms":10000,"task":"t"}),
     );
     for _ in 0..2 {
         f.call("b", "handoff.accept", json!({"id":"next"}));

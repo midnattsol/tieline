@@ -70,8 +70,10 @@ for different filters. Changing a filter requires a fresh reconciliation.
   handled messages with `agent.ack`. Unanswered questions can remain pending
   after acknowledgement. Inspect receipts separately for delivery status.
 - Save the returned checkpoint after reconciliation. Retry timeouts with the
-  same checkpoint. On stream reset or expired history, take a fresh snapshot
-  before reconciling. This recovers pending work, not transient events.
+  same checkpoint. For `invalid_request` with `data.reason` equal to
+  `stream_reset`, `cursor_expired` or `cursor_future`, take a fresh snapshot
+  before reconciling. Only pending work can be recovered this way. Preserve
+  other errors, including authorization failures.
 - An adapter can set a local dirty flag while a worker is busy. Drain pending
   work before sleeping again. Deduplicate side effects by ID across retries.
   No wake call prints to the display, writes a PTY or starts a model turn.

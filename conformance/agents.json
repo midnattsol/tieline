@@ -7,5 +7,16 @@
   {"op":"context.read","params":{"task":"absent"},"error":"not_found"},
   {"op":"agent.find","params":{"capabilities":["unknown"]},"expect":{"agents":[]}},
   {"op":"wait","params":{"any":[]},"error":"invalid_request"},
-  {"op":"wait","params":{"any":[{"free":"absent"}]},"expect":{"index":0,"free":"absent"}}
+  {"op":"wait","params":{"any":[{"free":"absent"}]},"expect":{"index":0,"free":"absent"}},
+  {"op":"agent.identity","params":{},"options":{"id":27},"response":{"id":27},"expect":{"address":"test/bob"}},
+  {"op":"agent.ping","params":{"id":"m","to":"alice"},"expect":{"status":"accepted"}},
+  {"op":"agent.get","params":{"id":"m","fields":["receipt"]},"expect":{"receipt":{"id":"m","status":"accepted","answer_id":null}}},
+  {"op":"agent.ack","params":{"id":"m"},"error":"denied"},
+  {"op":"grant.request","params":{"id":"g","owner":"alice","resource":"editor","action":"read","ttl_ms":60000},"expect":{"status":"pending"}},
+  {"op":"grant.get","params":{"id":"g"},"expect":{"subject":"bob","owner":"alice","status":"pending"}},
+  {"op":"grant.approve","params":{"id":"g","revision":"old"},"error":"denied"},
+  {"op":"resource.read","params":{"ref":"tieline://test/text"},"options":{"cursor":1,"max_bytes":4},"expect":{"text":"🐈"},"response":{"cursor":5,"truncated":true}},
+  {"op":"resource.read","params":{"ref":"tieline://test/text"},"options":{"cursor":1,"max_bytes":3},"error":"invalid_request"},
+  {"op":"agent.wake","params":{"epoch":"old"},"options":{"cursor":0},"error":"invalid_request","reason":"stream_reset"},
+  {"op":"wait","params":{"any":[{"event":"agent.ping"}]},"options":{"cursor":5000},"error":"invalid_request","reason":"cursor_future"}
 ]

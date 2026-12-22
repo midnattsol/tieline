@@ -1,6 +1,11 @@
 //! Protocol negotiation, authentication and request routing.
 use super::*;
 
+// Include repeated IDs, topic names, sequence, epoch, receipt and response framing.
+pub(super) const ENVELOPE: usize = 2048;
+// Keep at least 2 KiB for the payload in addition to the event/response reserve.
+const MIN_FRAME: usize = ENVELOPE + 2048;
+
 impl Runtime {
     fn hello(&self, params: &Value, max_line: usize) -> Response {
         let mut supported = vec![
@@ -32,14 +37,7 @@ impl Runtime {
         )
     }
 
-    pub(super) fn serve(
-        self,
-        config: ServerConfig,
-        resolve: impl Authorizer,
-        recheck_wait: bool,
-    ) -> Result<Server, TransportError> {
-        let resolve = Arc::new(resolve);
-        let auth = resolve.clone();
+    fn authorize_inbox(&self, auth: Arc<impl Authorizer>) {
         self.bus.set_subscribe_auth(move |req, peer| {
             let who = auth
                 .resolve(req.token.as_deref(), peer)
@@ -52,18 +50,41 @@ impl Runtime {
             }
             Ok(())
         });
+    }
+
+    pub(super) fn serve(
+        mut self,
+        config: ServerConfig,
+        resolve: impl Authorizer,
+        recheck_wait: bool,
+    ) -> Result<Server, TransportError> {
+        let resolve = Arc::new(resolve);
+        self.authorize_inbox(resolve.clone());
         let max_line = config.max_line_bytes.max(1024);
+        self.frame_bytes = max_line;
         let runtime = Arc::new(self);
-        runtime.start_timer()?;
         let config = config.with_event_bus(runtime.bus.clone());
-        let description =
-            json!({"manifest":manifest::build(config.capabilities(), runtime.history > 0)});
+        if max_line < MIN_FRAME {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("coordination requires at least {MIN_FRAME} frame bytes"),
+            )
+            .into());
+        }
+        let catalog = manifest::Catalog::new(config.capabilities(), runtime.history > 0, max_line)?;
+        let timer = runtime.start_timer()?;
+        let owner = runtime.clone();
+        #[cfg(all(unix, feature = "persistence"))]
+        if let Some(store) = &owner.store {
+            store.recover_socket(&config.socket_path)?;
+        }
         let mut server = Server::bind_streaming(config, move |mut req, peer, sender| {
+            let _timer = &timer;
             if req.op == "hello" {
                 return runtime.hello(&req.params, max_line);
             }
             if req.op == "describe" {
-                return Response::ok(description.clone());
+                return catalog.page(&req);
             }
             let Some(who) = resolve
                 .resolve(req.token.as_deref(), peer)
@@ -75,7 +96,10 @@ impl Runtime {
                 .params
                 .as_object_mut()
                 .and_then(|p| p.remove("session_id"));
-            if req.op == "agent.identity" {
+            let Some(op) = manifest::lookup(&req.op) else {
+                return missing();
+            };
+            if op.handler == Handler::Identity {
                 if session.as_ref().is_some_and(|id| id != &who.session_id)
                     || req.params != json!({})
                 {
@@ -87,18 +111,18 @@ impl Runtime {
             if session != Some(json!(who.session_id)) {
                 return denied();
             }
-            if crate::protocol::size::json_len(&req.params) + 1024 > max_line {
+            if crate::protocol::size::json_len(&req.params) + ENVELOPE > max_line {
                 return invalid("payload too large for coordination frames");
             }
-            let read = req.op == "resource.read";
-            let projection = if manifest::PROJECTED.contains(&req.op.as_str()) {
+            let read = op.handler == Handler::ReadResource;
+            let projection = if op.mode == Mode::Project {
                 req.params.as_object_mut().and_then(|p| p.remove("fields"))
             } else {
                 None
             };
-            let result = if matches!(req.op.as_str(), "agent.wake" | "wait") {
+            let result = if matches!(op.handler, Handler::Wake | Handler::Wait) {
                 // Older wait adapters redeem a one-shot ticket and recheck in the host.
-                let wake = req.op == "agent.wake";
+                let wake = op.handler == Handler::Wake;
                 let token = req.token.take();
                 let result = if wake {
                     runtime.wake(&who, &req, sender)
@@ -110,12 +134,17 @@ impl Runtime {
                 }
                 result
             } else {
-                runtime.run(&who, req)
+                runtime.dispatch(&who, req, op)
             };
             projected_response(result, projection, read)
         })?;
         // Only committed notifications may advance this service's replay sequence.
         server.managed_bus = true;
+        #[cfg(all(unix, feature = "persistence"))]
+        if let Some(store) = &owner.store {
+            store.remember_socket(server.socket_path(), server.endpoint_identity())?;
+        }
+        owner.wake_timer();
         Ok(server)
     }
 }

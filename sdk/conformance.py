@@ -7,23 +7,32 @@ import tempfile
 import time
 from smoke import BIN, ROOT, serve, Client
 from python.tieline import ProtocolError
+from check_frames import check_frames
 
 
 def vectors(path, bob):
+    expected = bob.call("describe")["data"]["manifest"]
+    assert bob.call("describe", max_bytes=1024)["truncated"] is True
+    assert bob.describe(max_bytes=1024, id=31) == expected
     for vector in json.loads((ROOT / "conformance/agents.json").read_text()):
         try:
-            data = bob.call(vector["op"], vector["params"])["data"]
+            response = bob.call(vector["op"], vector["params"], **vector.get("options", {}))
+            data = response["data"]
+            assert vector.get("response", {}).items() <= response.items()
             assert "error" not in vector and vector["expect"].items() <= data.items()
         except ProtocolError as error:
             assert error.code == vector["error"]
-        request = dict(op=vector["op"], params=dict(vector["params"], session_id="test"))
+            assert error.reason == vector.get("reason")
+        request = dict(op=vector["op"], params=dict(vector["params"], session_id="test"), **vector.get("options", {}))
         p = sp.run([BIN, "call", path], input=json.dumps(request).encode(), capture_output=True,
                    env={**os.environ, "TIELINE_TOKEN":"bob"}, timeout=5)
         reply = json.loads(p.stdout)
         if "error" in vector:
             assert reply["error"]["code"] == vector["error"]
+            assert reply.get("data", {}).get("reason") == vector.get("reason")
         else:
             assert vector["expect"].items() <= reply["data"].items()
+            assert vector.get("response", {}).items() <= reply.items()
     sp.run(["node", ROOT/"sdk/conformance.mts", path], check=True, timeout=10)
 
 
@@ -42,7 +51,6 @@ def run(root):
         for i in range(2):
             with serve(path, state):
                 if not i:
-                    vectors(path, bob)
                     frames = bob.follow([topic])
                     for cmd in ([BIN,"listen",path,topic], ["node","--input-type=module","-e",code,path]):
                         procs.append(sp.Popen(cmd, cwd=ROOT, env=env, stdout=sp.PIPE))
@@ -58,6 +66,11 @@ def run(root):
 
 
 if __name__ == "__main__":
+    check_frames()
     with tempfile.TemporaryDirectory() as work:
+        path = Path(work)/"vectors.sock"
+        with serve(path, Path(work)/"state"):
+            Client(path, "alice", "test").call("resource.put", {"id":"text", "readers":["bob"], "text":"a🐈b"})
+            vectors(path, Client(path, "bob", "test"))
         run(Path(work))
     print("Rust, Python, TypeScript: vectors and restart ok")

@@ -32,7 +32,7 @@ with tempfile.TemporaryDirectory() as work:
             print(json.dumps(dict(system=platform.system(),machine=platform.machine(),
                 workers=workers,op=operation,calls=count,rps=round(count/elapsed),
                 p50_ms=round(timings[count//2],3),p95_ms=round(timings[int(count*.95)],3),
-                max_ms=round(max(timings),3))))
+                p99_ms=round(timings[int(count*.99)],3),max_ms=round(max(timings),3))))
     with smoke.serve(path,state):
         assert client.call("metrics")["data"]["writes"]==count
 

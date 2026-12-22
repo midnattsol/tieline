@@ -9,14 +9,16 @@ mod publish;
 pub use changes::ChangePublisher;
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::protocol::{ErrorCode, Event, Request, Response};
+#[cfg(any(unix, windows))]
+use crate::protocol::{ErrorCode, Response};
+use crate::protocol::{Event, Request};
 use crate::transport::{EventSender, PeerCred};
 
 /// Default upper bound on concurrent active subscriptions per [`EventBus`].
@@ -53,6 +55,7 @@ mod delivery;
 mod subscriptions;
 use delivery::{Delivery, Queue};
 struct SubscriberEntry {
+    active: Arc<AtomicBool>,
     auth: Option<Authorization>,
     queue: Option<Queue>,
     id: u64,
@@ -63,6 +66,7 @@ struct SubscriberEntry {
 type SubscribeAuthFn = dyn Fn(&Request, PeerCred) -> Result<(), String> + Send + Sync;
 
 struct History {
+    #[cfg(any(unix, windows, feature = "agents"))]
     epoch: String,
     capacity: usize,
     events: VecDeque<Arc<Event>>,
@@ -128,6 +132,7 @@ impl EventBus {
     pub fn with_limits(max_subscribers: usize, capacity: usize) -> Self {
         let history = (capacity > 0).then(|| {
             Mutex::new(History {
+                #[cfg(any(unix, windows, feature = "agents"))]
                 epoch: crate::new_generation(),
                 capacity,
                 events: VecDeque::new(),

@@ -16,7 +16,7 @@ impl Conversation {
             who,
             &record.from,
             "ack",
-            json!({"id":id,"from":who.agent,"status":"delivered"}),
+            json!({"id":id,"from":who.agent,"status":"delivered","generation":record.generation}),
         );
         Ok(record.receipt())
     }
@@ -66,13 +66,19 @@ impl Conversation {
                 Err(invalid("message id conflict"))
             };
         }
-        if self.messages.len() >= limit
-            || self
-                .sender_counts
-                .get(&who.agent)
-                .copied()
-                .unwrap_or_default()
-                >= limit.div_ceil(2).max(8)
+        // A question reserves the matching answer even if other senders
+        // fill the session or the recipient reaches its normal quota.
+        let active = self.active_messages();
+        let reserved = active.saturating_add(self.unanswered);
+        if active >= limit
+            || (kind != "answer"
+                && (reserved.saturating_add(usize::from(kind == "question")) >= limit
+                    || self
+                        .sender_counts
+                        .get(&who.agent)
+                        .copied()
+                        .unwrap_or_default()
+                        >= limit.div_ceil(2).max(8)))
         {
             return Err(Response::err(ErrorCode::Busy, "message capacity reached"));
         }
@@ -90,7 +96,9 @@ impl Conversation {
             let question = self.messages.get_mut(id).unwrap();
             question.answer_id = Some(msg.id.clone());
             question.delivered = true;
+            self.unanswered -= 1;
         }
+        self.unanswered += usize::from(kind == "question");
         let id = msg.id.clone();
         let record = Record {
             message: msg,
@@ -99,6 +107,7 @@ impl Conversation {
             delivered: false,
             answer_id: None,
             created_ms: registry::now(),
+            generation: crate::new_generation(),
         };
         *self.sender_counts.entry(who.agent.clone()).or_default() += 1;
         self.messages.insert(id.clone(), record);
@@ -152,7 +161,10 @@ impl Conversation {
             json!({"id":task.id}),
         ));
         if task.status.as_deref() == Some("done") {
+            self.finished_tasks.insert(task.id.clone(), registry::now());
             registry::release_files(&mut self.leases, &task, &who.agent, &who.session_id, out);
+        } else {
+            self.finished_tasks.remove(&task.id);
         }
         let result = json!({"owner":who.agent,"task":task});
         self.tasks
@@ -160,42 +172,28 @@ impl Conversation {
         Ok(result)
     }
 
-    fn prune(&mut self, who: &Identity, out: &mut Vec<Event>, params: &Value) -> ResultData {
-        let before = params["before_ms"]
-            .as_u64()
-            .filter(|n| *n <= registry::now())
-            .ok_or_else(|| invalid("invalid cutoff"))?;
-        let count = self.prune_jobs(who, before);
-        if count > 0 {
-            out.push(change(
-                &who.session_id,
-                "task.pruned",
-                json!({"count":count}),
-            ));
-        }
-        let old = self.messages.len();
-        self.messages.retain(|_, r| {
-            r.from != who.agent
-                || r.created_ms > before
-                || !r.delivered
-                || matches!(r.kind.as_str(), "question" | "answer")
-        });
-        if let Some(count) = self.sender_counts.get_mut(&who.agent) {
-            *count -= old - self.messages.len();
-        }
-        let drafts = self.prune_drafts(who, before);
-        Ok(
-            json!({"grants":self.prune_access(who,before),"jobs":count,"messages":old-self.messages.len(),"drafts":drafts}),
-        )
-    }
-
     fn agent_op(
         &mut self,
         who: &Identity,
         out: &mut Vec<Event>,
-        req: Request,
+        mut req: Request,
         limit: usize,
     ) -> ResultData {
+        if req.op == "agent.answer"
+            && let Some(generation) = req
+                .params
+                .as_object_mut()
+                .and_then(|p| p.remove("reply_generation"))
+        {
+            let question = req.params["reply_to"]
+                .as_str()
+                .and_then(|id| self.messages.get(id));
+            if question.is_none_or(|q| {
+                q.kind != "question" || q.message.to != who.agent || q.generation != generation
+            }) {
+                return Err(missing());
+            }
+        }
         let id = req.params["id"].as_str().unwrap_or_default();
         match req.op.as_str() {
             "agent.ping" => self.ping(who, out, req.params, limit),
@@ -207,7 +205,17 @@ impl Conversation {
                 parse(req.params)?,
                 limit,
             ),
-            "agent.ack" => self.ack(who, id, out),
+            "agent.ack" => {
+                if let Some(g) = req.params.get("generation")
+                    && self
+                        .messages
+                        .get(id)
+                        .is_none_or(|r| r.message.to != who.agent || g != &r.generation)
+                {
+                    return Err(missing());
+                }
+                self.ack(who, id, out)
+            }
             "agent.get" => {
                 let r = self
                     .messages
@@ -216,21 +224,18 @@ impl Conversation {
                     .ok_or_else(missing)?;
                 Ok(json!({"message":r,"receipt":r.receipt()}))
             }
-            "agent.pending" => Ok(page(
-                &req.params,
-                self.messages
-                    .values()
-                    .filter(|r| {
-                        r.message.to == who.agent
-                            && (!r.delivered || (r.kind == "question" && r.answer_id.is_none()))
-                    })
-                    .map(|r| r.message.id.as_str()),
-            )),
-            "agent.register" | "agent.unregister" | "agent.find" | "agent.info" => {
-                self.presence(who, req, limit)
-            }
             _ => Err(Response::err(ErrorCode::NotFound, "unknown operation")),
         }
+    }
+
+    pub(super) fn pending<'a>(&'a self, who: &'a Identity) -> impl Iterator<Item = &'a str> {
+        self.messages
+            .values()
+            .filter(move |r| {
+                r.message.to == who.agent
+                    && (!r.delivered || (r.kind == "question" && r.answer_id.is_none()))
+            })
+            .map(|r| r.message.id.as_str())
     }
 
     pub(super) fn handle(
@@ -239,36 +244,36 @@ impl Conversation {
         out: &mut Vec<Event>,
         req: Request,
         limit: usize,
+        handler: Handler,
     ) -> ResultData {
-        if req.op.starts_with("agent.") {
-            return self.agent_op(who, out, req, limit);
-        }
-        let id = req.params["id"].as_str().unwrap_or_default();
-        match req.op.as_str() {
-            "capsule.export" | "capsule.import" | "context.read" | "context.set" => {
-                self.context(who, req, limit, out)
-            }
-            "trace" | "metrics" => self.trace.query(who, &req),
-            "maintenance.prune" => self.prune(who, out, &req.params),
-            "lease.acquire" | "lease.renew" | "lease.release" | "lease.get" => {
-                self.lease(who, req, limit, out)
-            }
-            "handoff" | "handoff.get" | "handoff.accept" | "handoff.decline" | "handoff.cancel" => {
-                self.transfer(who, req, out, limit)
-            }
-            "handoff.pending" => Ok(page(&req.params, self.offers(who))),
-            "resource.put" | "resource.info" | "resource.read" => self.resource(who, req, limit),
-            "task.enqueue" | "task.claim" | "task.heartbeat" | "task.complete" | "task.fail"
-            | "task.retry" | "task.abandon" | "task.inspect" | "task.queue" => {
-                self.queue(who, req, limit, out)
-            }
-            "task.update" => self.update_task(who, req, limit, out),
-            "task.get" => {
+        match handler {
+            Handler::Message => self.agent_op(who, out, req, limit),
+            Handler::Pending => Ok(page(&req.params, self.pending(who), self.frame_budget)),
+            Handler::Presence => self.presence(who, req, limit),
+            Handler::Grant => self.access(who, req, out, limit),
+            Handler::Context => self.context(who, req, limit, out),
+            Handler::Trace => self.trace.query(who, &req, self.frame_budget),
+            Handler::Metrics => self.metrics(who, &req, limit),
+            Handler::Prune => self.prune(who, out, &req.params, limit),
+            Handler::Lease => self.lease(who, req, limit, out),
+            Handler::Handoff => self.transfer(who, req, out, limit),
+            Handler::Offers => Ok(page(&req.params, self.offers(who), self.frame_budget)),
+            Handler::Resource | Handler::ReadResource => self.resource(who, req, limit),
+            Handler::Queue => self.queue(who, req, limit, out),
+            Handler::Update => self.update_task(who, req, limit, out),
+            Handler::GetTask => {
+                let id = req.params["id"].as_str().unwrap_or_default();
                 let (owner, task) = self.tasks.get(id).ok_or_else(missing)?;
                 Ok(json!({"owner":owner,"task":task}))
             }
-            "task.list" => Ok(page(&req.params, self.tasks.keys().map(String::as_str))),
-            _ => Err(Response::err(ErrorCode::NotFound, "unknown operation")),
+            Handler::ListTasks => Ok(page(
+                &req.params,
+                self.tasks.keys().map(String::as_str),
+                self.frame_budget,
+            )),
+            Handler::Wait | Handler::Wake | Handler::Identity | Handler::Snapshot => {
+                Err(invalid("operation requires runtime context"))
+            }
         }
     }
 }

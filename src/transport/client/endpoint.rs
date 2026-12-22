@@ -23,7 +23,7 @@ impl Client {
         self
     }
 
-    /// Overrides the maximum NDJSON line length accepted from the server (minimum 1024 bytes).
+    /// Overrides the maximum NDJSON line length sent or received (minimum 1024 bytes).
     pub fn with_max_line_bytes(mut self, max_line_bytes: usize) -> Self {
         self.max_line_bytes = max_line_bytes.max(1024);
         self
@@ -37,46 +37,45 @@ impl Client {
     /// Opens a persistent [`Session`] to the server.
     #[cfg(unix)]
     pub fn connect_session(&self) -> Result<Session, TransportError> {
-        Ok(self.session_from_stream(UnixStream::connect(&self.socket_path)?))
+        let socket = crate::transport::unix::connect(&self.socket_path, self.timeout)?;
+        Ok(self.session(Stream {
+            socket,
+            deadline: None,
+        }))
     }
 
-    #[cfg(unix)]
-    pub(super) fn session_from_stream(&self, stream: UnixStream) -> Session {
-        let _ = stream.set_read_timeout(Some(self.timeout));
-        let _ = stream.set_write_timeout(Some(self.timeout));
-        let stream = crate::transport::unix::SharedStream(stream.into());
-        let writer = stream.clone();
-        let timeout_stream = stream.0.clone();
-        let set_read_timeout: TimeoutSetter =
-            Box::new(move |dur| timeout_stream.set_read_timeout(dur));
-        Session {
-            last_frame_bytes: 0,
-            scratch: Vec::new(),
-            reader: BufReader::new(Box::new(stream)),
-            writer: Box::new(writer),
-            max_line_bytes: self.max_line_bytes,
-            io_timeout: self.timeout,
-            set_read_timeout: Some(set_read_timeout),
-        }
+    #[cfg(all(unix, test))]
+    pub(super) fn session_from_stream(
+        &self,
+        stream: UnixStream,
+    ) -> Result<Session, TransportError> {
+        stream.set_nonblocking(true)?;
+        Ok(self.session(Stream {
+            socket: stream,
+            deadline: None,
+        }))
     }
 
-    /// Opens a persistent [`Session`] to a Windows Named Pipe server.
+    /// Opens a persistent session to a Windows Named Pipe.
     #[cfg(windows)]
     pub fn connect_session(&self) -> Result<Session, TransportError> {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&self.socket_path)?;
-        let writer = file.try_clone()?;
-        Ok(Session {
+        let socket = crate::transport::windows::Pipe::open(&self.socket_path, self.timeout)?;
+        Ok(self.session(Stream {
+            socket: Some(socket),
+            deadline: None,
+        }))
+    }
+
+    #[cfg(any(unix, windows))]
+    fn session(&self, stream: Stream) -> Session {
+        Session {
+            reader: BufReader::new(stream),
+            invalid: false,
             last_frame_bytes: 0,
             scratch: Vec::new(),
-            reader: BufReader::new(Box::new(file)),
-            writer: Box::new(writer),
             max_line_bytes: self.max_line_bytes,
-            io_timeout: self.timeout,
-            set_read_timeout: None,
-        })
+            io_timeout: self.timeout.min(MAX_CALL_TIMEOUT),
+        }
     }
 
     /// Unsupported on platforms without Unix sockets or Windows Named Pipes.
@@ -108,11 +107,18 @@ impl Client {
                 if remaining == 0 {
                     cursor = sub.head;
                 }
-                session.apply_read_timeout(None);
-                while let Some(ev) = session.read_event()? {
+                session.reader.get_mut().deadline = None;
+                while let Some(ev) = session.next_event()? {
                     let seq = ev.seq.ok_or_else(|| {
                         io::Error::new(io::ErrorKind::InvalidData, "missing sequence")
                     })?;
+                    if seq <= cursor || (seq <= sub.head) != (remaining > 0) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid event sequence",
+                        )
+                        .into());
+                    }
                     failures = 0;
                     match receive(&sub.epoch, ev) {
                         Ok(false) => return Ok(()),
@@ -159,8 +165,20 @@ impl Client {
 
     /// Executes a single request/response call over a fresh connection.
     pub fn call(&self, req: &Request) -> Result<Response, TransportError> {
+        let start = Instant::now();
         let mut session = self.connect_session()?;
-        session.call(req)
+        let left = self
+            .timeout
+            .min(MAX_CALL_TIMEOUT)
+            .saturating_sub(start.elapsed());
+        session.call_with_events(req, left, |_| {})
+    }
+
+    /// Fetch all pages of a `describe` request on one connection under one
+    /// deadline. Use [`Self::call`] for individual wire pages.
+    pub fn describe(&self, req: &Request) -> Result<Response, TransportError> {
+        let deadline = Instant::now() + self.timeout.min(MAX_CALL_TIMEOUT);
+        self.connect_session()?.describe_until(req, deadline)
     }
 
     /// Sends a built-in `"cancel"` request for an in-flight operation `target_id` on the server.

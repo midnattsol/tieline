@@ -27,8 +27,10 @@ for frame in client.subscribe(["agent.project.worker.*", "coordination.project.*
 
 The lease context renews every third of the TTL and releases on exit.
 If renewal fails it reports the error on exit. A protected write must still
-verify ownership and the fence. Do not mix automatic release with task
-completion or handoff that releases the same file while the context is active.
+verify ownership and the fence. Leases are independent by default. To link
+an acquisition to a manual task use `client.lease(..., task="parser")`.
+Keep that task open until the context exits. Completion or handoff of the
+linked task can release the lease early.
 
 ## TypeScript on Node.js
 
@@ -51,14 +53,34 @@ for await (const frame of client.subscribe(["agent.project.worker.*"], cursor, e
 Both subscription iterators yield the replay acknowledgement first. Save
 its epoch, then checkpoint each event sequence once processed. An interrupted
 stream raises an error. Reopen using the saved cursor and epoch. Check
-`ProtocolError.code` for rejected requests. Both clients support
-`cursor`, `timeout_ms` and `max_bytes` as call options, passed by keyword
-in Python or in a third options object in TypeScript. JavaScript sequence
-numbers must fit the safe integer range.
+`ProtocolError.code` for rejected requests. When `reason` is `stream_reset`,
+`cursor_expired` or `cursor_future`, reconcile pending work from a new snapshot.
+
+Both clients accept `id`, `cursor`, `timeout_ms`, `deadline_ms` and `max_bytes`
+as Python keywords or a third options object in TypeScript. A supplied
+`id` must match the reply. JavaScript integers must be safe. `timeout_ms`
+is the server's wait hint. `deadline_ms` is the client's total budget,
+defaulting to the hint plus 2000 ms and capped at 600000 ms. Heartbeats,
+blank lines and fragmented reads share the same deadline. A subscription
+listens without an idle deadline after its acknowledgement. Check the
+effect of a timed-out write before retrying it.
+
+## Catalogs and small frames
+
+Use `client.describe()` in Python or `await client.describe()` in TypeScript
+to get the manifest directly, including every operation and its capabilities.
+Both methods keep a single connection and deadline, with a total limit of
+64 pages and 256 KiB. Use `max_bytes` to request smaller pages. A raw
+`call("describe")` returns one wire response, which can have `truncated` set.
+For ID lists, send the last ID as `after` when `data.more` is true or the
+page contains 100 IDs. See [snapshot paging](../docs/agents.md#durable-recovery).
 
 ## Rust
 
 Use the crate's `Client`, `Request` and `Session` with the same wire operations.
+`Client::describe(&request)` and `Session::describe(&request)` collect an
+entire `describe` response. Decode its data with `Manifest::from_description`.
+`Client::call` and `Session::call` return one page at a time.
 
 ```rust
 use serde_json::json;

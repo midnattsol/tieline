@@ -5,6 +5,7 @@ mod auth;
 mod context;
 mod conversation;
 mod handoff;
+mod maintenance;
 mod manifest;
 mod queue;
 #[cfg(feature = "persistence")]
@@ -20,7 +21,7 @@ mod wake;
 
 use auth::valid;
 pub use auth::{Authorizer, Identity};
-use manifest::OPS;
+use manifest::{Handler, Mode, Operation};
 #[cfg(feature = "persistence")]
 use records::Records;
 #[cfg(not(feature = "persistence"))]
@@ -58,6 +59,8 @@ struct Record {
     answer_id: Option<String>,
     #[serde(default)]
     created_ms: u64,
+    #[serde(default)]
+    generation: String,
 }
 
 impl Record {
@@ -90,8 +93,17 @@ struct Conversation {
     #[cfg(feature = "persistence")]
     #[serde(skip)]
     journal: Option<storage::Watermark>,
+    #[cfg(feature = "persistence")]
+    #[serde(skip)]
+    timings: storage::Timings,
+    #[serde(skip)]
+    frame_budget: usize,
     #[serde(skip)]
     sender_counts: BTreeMap<String, usize>,
+    #[serde(skip)]
+    unanswered: usize,
+    #[serde(default)]
+    finished_tasks: Records<String, u64>,
     #[serde(default)]
     access: Records<String, access::Access>,
     #[serde(default)]
@@ -108,6 +120,12 @@ struct Conversation {
     resources: Records<String, resources::Resource>,
     offers: Records<String, handoff::Offer>,
     messages: Records<String, Record>,
+    // Both halves of a resolved pair stay readable by ID, with no second
+    // copy of the message bodies and no change to the original receipts.
+    #[serde(default)]
+    archived: Records<String, ()>,
+    #[serde(skip)]
+    archived_text_bytes: usize,
     tasks: Records<String, (String, Task)>,
 }
 
@@ -138,10 +156,32 @@ fn notify(out: &mut Vec<Event>, who: &Identity, to: &str, kind: &str, mut data: 
     ));
 }
 
-fn page<'a>(params: &Value, ids: impl Iterator<Item = &'a str>) -> Value {
+fn id_page<'a>(
+    params: &Value,
+    ids: impl Iterator<Item = &'a str>,
+    mut bytes: usize,
+) -> (Vec<&'a str>, bool) {
     let after = params["after"].as_str().unwrap_or_default();
-    let ids: Vec<_> = ids.filter(|id| *id > after).take(100).collect();
-    json!({"ids":ids})
+    let mut list = Vec::new();
+    for id in ids.filter(|id| *id > after) {
+        // All IDs are validated ASCII components. Include quotes and comma.
+        let cost = id.len() + 3;
+        if list.len() == 100 || cost > bytes {
+            return (list, true);
+        }
+        bytes -= cost;
+        list.push(id);
+    }
+    (list, false)
+}
+
+fn page<'a>(params: &Value, ids: impl Iterator<Item = &'a str>, bytes: usize) -> Value {
+    let (ids, more) = id_page(params, ids, bytes);
+    if more {
+        json!({"ids":ids,"more":true})
+    } else {
+        json!({"ids":ids})
+    }
 }
 
 /// Bind an in-memory service that revalidates both wait and agent.wake replies.
@@ -157,7 +197,8 @@ pub fn bind_authorized(
 /// Binds a dedicated coordination service with its own authenticated replay bus.
 ///
 /// Resolve each token and peer to a trusted identity. Never trust names from request
-/// parameters. `limit` caps messages and tasks separately per authorized session.
+/// parameters. `limit` caps active messages, archived messages and tasks separately
+/// per authorized session. The archive also caps message text at 16 MiB.
 /// Retire the service at the end of the project. Its state lives in memory.
 pub fn bind<F>(
     config: ServerConfig,
@@ -221,12 +262,7 @@ fn durable_runtime(
             .bus
             .restore(&loaded.epoch, loaded.head, &loaded.events);
         for session in loaded.sessions.values_mut() {
-            for record in session.messages.values() {
-                *session
-                    .sender_counts
-                    .entry(record.from.clone())
-                    .or_default() += 1;
-            }
+            session.restore_counts()?;
         }
         *state = loaded;
     }
@@ -236,14 +272,16 @@ fn durable_runtime(
 }
 
 #[derive(Serialize, Deserialize)]
-struct State {
+struct State<S = BTreeMap<String, Conversation>> {
     version: u32,
     #[serde(default)]
     transaction: u64,
     epoch: String,
     head: u64,
     events: VecDeque<Event>,
-    sessions: BTreeMap<String, Conversation>,
+    sessions: S,
+    #[serde(default)]
+    journal_required: bool,
     #[serde(skip)]
     failed: bool,
 }
@@ -255,6 +293,7 @@ struct Runtime {
     timer: std::sync::OnceLock<std::thread::Thread>,
     history: usize,
     limit: usize,
+    frame_bytes: usize,
     bus: EventBus,
     #[cfg(feature = "persistence")]
     store: Option<storage::Store>,
@@ -271,6 +310,7 @@ impl Runtime {
             sessions: BTreeMap::new(),
             events: VecDeque::new(),
             failed: false,
+            journal_required: false,
         };
         Self {
             state: Mutex::new(state),
@@ -280,40 +320,70 @@ impl Runtime {
             bus,
             history,
             limit,
+            frame_bytes: crate::DEFAULT_MAX_LINE_BYTES,
             #[cfg(feature = "persistence")]
             store: None,
         }
     }
 
-    fn run(&self, who: &Identity, mut req: Request) -> ResultData {
-        let write = OPS
-            .iter()
-            .find(|(name, _, _)| *name == req.op)
-            .ok_or_else(missing)?
-            .2;
-        let _write = (write || req.op == "agent.snapshot").then(|| self.writes.lock().unwrap());
+    fn failed(&self, state: &State) -> bool {
+        #[cfg(feature = "persistence")]
+        if self.store.as_ref().is_some_and(storage::Store::failed) {
+            return true;
+        }
+        state.failed
+    }
+
+    #[cfg(all(test, feature = "persistence"))]
+    fn run(&self, who: &Identity, req: Request) -> ResultData {
+        let op = manifest::lookup(&req.op).ok_or_else(missing)?;
+        self.dispatch(who, req, op)
+    }
+
+    fn dispatch(&self, who: &Identity, mut req: Request, op: &Operation) -> ResultData {
+        let write = op.mode == Mode::Write;
+        #[cfg(feature = "persistence")]
+        let start = std::time::Instant::now();
+        let _write = write.then(|| self.writes.lock().unwrap());
         let mut state = self.state.lock().unwrap();
-        if state.failed {
+        if self.failed(&state) {
             return Err(unavailable());
         }
         let mut out = Vec::new();
-        let session = state.sessions.entry(who.session_id.clone()).or_default();
-        if req.op == "agent.snapshot" {
-            let tasks = page(&req.params, session.tasks.keys().map(String::as_str));
-            let offers = page(&req.params, session.offers(who));
-            let mut pending = req;
-            pending.op = "agent.pending".into();
-            let messages = session.handle(who, &mut out, pending, self.limit)?;
-            return Ok(
-                json!({"agent":who.agent,"epoch":state.epoch,"cursor":state.head,"tasks":tasks["ids"],"handoffs":offers["ids"],"messages":messages["ids"]}),
-            );
+        let State {
+            sessions,
+            epoch,
+            head,
+            ..
+        } = &mut *state;
+        let session = sessions.entry(who.session_id.clone()).or_default();
+        #[cfg(feature = "persistence")]
+        if write {
+            session.timings.lock_wait = start.elapsed();
         }
-        let lease = req.op.starts_with("lease.") || req.op.starts_with("task.");
+        session.frame_budget = self.frame_bytes - server::ENVELOPE;
+        if op.handler == Handler::Snapshot {
+            let budget = session.frame_budget / 3;
+            let (tasks, t) = id_page(
+                &req.params,
+                session.tasks.keys().map(String::as_str),
+                budget,
+            );
+            let (offers, h) = id_page(&req.params, session.offers(who), budget);
+            let (messages, m) = id_page(&req.params, session.pending(who), budget);
+            let mut snapshot = json!({"agent":who.agent,"epoch":epoch,"cursor":head,
+                "tasks":tasks,"handoffs":offers,"messages":messages});
+            if t || h || m {
+                snapshot["more"] = json!({"tasks":t,"handoffs":h,"messages":m});
+            }
+            return Ok(snapshot);
+        }
+        let lease = matches!(
+            op.handler,
+            Handler::Lease | Handler::Queue | Handler::Update
+        );
         let span = trace::Span::begin(&mut req)?;
-        let result = match req.op.as_str() {
-            op if op.starts_with("grant.") => session.access(who, req, &mut out, self.limit),
-            _ => session.handle(who, &mut out, req, self.limit),
-        };
+        let result = session.handle(who, &mut out, req, self.limit, op.handler);
         if write {
             session.trace.record(who, span, &result);
 
@@ -350,10 +420,11 @@ impl Runtime {
             self.changed.notify_all();
             return Err(unavailable());
         }
-        self.changed.notify_all();
-        drop(state);
-        for event in changes {
-            self.bus.publish_event(event);
+        if !changes.is_empty() {
+            let deliver = self.bus.stage_commit(changes);
+            self.changed.notify_all();
+            drop(state);
+            deliver();
         }
         Ok(())
     }

@@ -3,7 +3,7 @@
 | Field | Value |
 | :--- | :--- |
 | **Protocol Identifier** | `tieline/1` |
-| **Document Status** | Draft Standard (Reference Implementation: `tieline` v0.4.1) |
+| **Document Status** | Draft Standard (Reference Implementation: `tieline` v0.5.0) |
 | **Encoding** | UTF-8 Newline-Delimited JSON (NDJSON) |
 | **Transports** | Unix Domain Sockets (`AF_UNIX`, `SOCK_STREAM`), Windows Named Pipes |
 | **Repository** | `https://github.com/midnattsol/tieline` |
@@ -40,7 +40,7 @@ It is explicitly optimized for the constraints of LLM-driven harnesses:
 1. **Compact discovery** lets hosts summarize operations and omit schemas from model context. Prompt size varies by service and tokenizer.
 2. **Incremental output reads**: First-class `cursor` deltas and UTF-8-safe `max_bytes` tail budgets to avoid re-reading stale output.
 3. **Zero-polling asynchronous signaling**: In-flight push `Event` frames (`heartbeat`, `progress`), topic-filtered pub-sub (`subscribe` / `unsubscribe`), and out-of-band cooperative `cancel`.
-4. **Defense-in-depth local security**: Same-user OS transport hardening (`0700`/`0600` sockets, `SO_PEERCRED` / `getpeereid`, `PIPE_REJECT_REMOTE_CLIENTS`) combined with optional per-resource capability grants (TTL, constant-time bearer tokens, kernel PID binding).
+4. **Local access control** combines Unix peer checks or local-only Windows pipes with optional per-resource grants, expiry, bearer tokens and PID binding.
 5. **Implementation simplicity**: Plain UTF-8 JSON lines over standard OS local streams; implementable in any language with no external SDKs.
 
 `tieline/1` is **strictly a local IPC protocol**. Network transport, remote authentication, and internet exposure are explicitly out of scope.
@@ -77,6 +77,7 @@ All protocol messages are encoded as **UTF-8 JSON objects** serialized on a sing
 3. Receivers MUST strip a single optional trailing Carriage Return (`0x0D`, `\r`) preceding `\n` for CRLF tolerance.
 4. Receivers MUST ignore empty or whitespace-only lines.
 5. An EOF (`0` bytes read) on a frame boundary terminates the Session cleanly.
+6. EOF before LF, invalid UTF-8 and timeouts with an incomplete frame MUST NOT dispatch a request. Discard the connection unless the reader can preserve the complete prefix.
 
 ### 3.3 Bounded Frame Length
 
@@ -101,7 +102,7 @@ Tools exposing a discoverable `tieline/1` service SHOULD bind their endpoint usi
   - Runtime directory: `$XDG_RUNTIME_DIR/tieline` when `XDG_RUNTIME_DIR` is set and non-empty; otherwise `<temp_dir>/tieline-<euid>`.
   - Socket filename: `<tool>-<pid>.sock` (where `<tool>` is a non-empty tool identifier and `<pid>` is the decimal OS process ID).
   - Servers MAY additionally maintain an atomic symlink (e.g., `latest.sock` or `<tool>.sock`) updated via temporary symlink + `rename(2)`.
-  - Discovery scans MUST ignore entries named `latest.sock` and non-`.sock` entries.
+  - Discovery scans MUST ignore `latest.sock`, symlinks, non-sockets and entries owned by other users.
 - **Windows**:
   - Canonical Named Pipe path: `\\.\pipe\tieline-<tool>-<pid>`.
 
@@ -109,19 +110,21 @@ Tools exposing a discoverable `tieline/1` service SHOULD bind their endpoint usi
 
 1. On Unix, when a filename matches `<tool>-<pid>.sock`, discovery SHOULD verify process liveness via `kill(pid, 0)` (treating `0` and `EPERM` as alive, and `ESRCH` as dead) to avoid waking idle server threads on every scan.
 2. When no PID is present in the filename, discovery MAY probe liveness via `connect(2)`.
-3. A Server MUST remove its socket file (and its `latest` symlink if it still points to that socket path) on graceful shutdown.
-4. Because `SIGKILL` or hard crashes leave stale socket files on disk, implementations MAY provide a pruning pass that deletes `<tool>-<pid>.sock` entries **only when all three conditions hold**:
+3. Bind MUST preserve existing entries. On shutdown the Server SHOULD remove its own socket and alias after checking their identities. It MUST preserve replacement entries.
+4. After a crash, implementations MAY prune `<tool>-<pid>.sock` entries only under these conditions
    - The path is a Unix socket (`S_IFSOCK`, checked via `lstat` / `symlink_metadata`, never following symlinks).
    - The socket is owned by the current effective UID (`meta.uid == geteuid()`).
    - `kill(pid, 0)` fails with `ESRCH`.
+   - A local connection is refused and a second check confirms the same device and inode.
+5. A persistent coordinator holding its exclusive writer lock can instead verify the exact path and socket identity recorded by the last writer. It still checks type, owner, connection refusal and identity before removal.
 
 ### 4.3 Multi-Instance Disambiguation
 
 When a Hub discovers multiple live instances of the same `<tool>`:
 
 1. If only one instance of `<tool>` is live, its routing `id` MUST be `<tool>`.
-2. If multiple instances share `<tool>`, each instance's routing `id` SHOULD be `<tool>@<pid>` when `pid` is known, or `<tool>#<index>` otherwise.
-3. Harnesses targeting a specific project directory SHOULD prefer the instance whose `Manifest.workspace` matches the target path by component-aligned path ancestry (`workspace == target`, `workspace` is an ancestor of `target`, or `target` is an ancestor of `workspace`).
+2. With multiple instances use `<tool>@<pid>` when known or `<tool>#<path-derived suffix>` otherwise. These IDs belong to the current catalog. Resolve exact IDs first. Reject ambiguous names with candidate IDs.
+3. Match a workspace by path components, preferring the exact path, then the closest ancestor, then a unique descendant. Ties and unrelated paths yield no selection.
 
 ---
 
@@ -191,7 +194,7 @@ Error example:
 | :--- | :--- | :---: | :--- |
 | `id` | `u64` | No | Echoed `Request.id`. Servers MUST echo `Request.id` verbatim when present on the request. |
 | `ok` | `bool` | **Yes** | `true` on success; `false` on error. |
-| `data` | JSON value | No | Operation result payload when `ok == true`. Omitted when absent. |
+| `data` | JSON value | No | Operation result on success. Errors may supply a machine-readable `data.reason` in addition to the required error. |
 | `error` | `ErrorInfo` | No | Structured error object when `ok == false`. MUST be present when `ok == false`. |
 | `cursor` | `u64` | No | Updated incremental delta cursor when applicable. |
 | `truncated` | `bool` | No | `true` if older content was trimmed to fit `max_bytes`; `false` otherwise. |
@@ -260,6 +263,16 @@ Every discoverable `tieline/1` Server MUST implement the `"describe"` operation.
 
 - Request: `{"op":"describe","params":{}}`
 - Response: `Response.ok == true`, where `data` is either a `Manifest` object directly OR `{"manifest": <Manifest>}`. Clients and Hubs MUST accept both forms.
+
+Large catalogs MAY use forward pages of whole operations (`8). When
+`truncated` is true, repeat `describe` on the same connection with `cursor`
+set to the cumulative number of operations returned. Every page includes the
+same header and the capability lists `projection` and `idempotency` refer
+only to operations on that page. Concatenate those lists and `ops` in order.
+The final continuation MUST return `truncated: false` and the final count.
+Reject changes to the header, duplicate operations, empty continuations or
+inconsistent cursors. Use the complete catalog for routing and policy checks.
+Single-frame responses can omit both paging fields.
 
 ### 7.1 `Manifest` Schema
 
@@ -428,6 +441,7 @@ Blocking `wait` operations MAY accept a tagged `WaitCondition` parameter:
 4. A Client waiting for a `Response` MUST accept and dispatch (or skip) interleaved `Event` frames until the `Response` arrives.
 5. If the Client supplied a `Request.id`, it MUST verify that `Response.id == Request.id`; a mismatch MUST be treated as a protocol error (`InvalidData`) and the Session MUST be discarded.
 6. Clients MUST enforce a bounded total call deadline (clamped to at most **600 seconds** in the reference implementation) even when heartbeats or events arrive continuously.
+7. Check the remaining deadline before sending, between fragments and after decoding. Zero budget sends nothing. After an ambiguous failure discard the session and check application state before retrying a mutation. Rejecting an oversized request locally leaves the stream aligned.
 
 ### 9.2 Out-of-Band Cooperative `cancel`
 
@@ -450,9 +464,11 @@ Rules:
 1. Servers track in-flight requests keyed by `(peer.pid, Request.id)` (when `Request.id` is present).
 2. A `cancel` request MUST only cancel in-flight operations whose registered `peer.pid` matches the cancelling peer's kernel-verified `peer.pid`, preventing cross-process cancellation spoofing on platforms providing kernel PIDs.
 3. If `target_id` has already completed, never existed, is omitted/invalid, or belongs to a different `peer.pid`, the Server MUST still return `ok: true` with `data.cancelled = false` (rather than `not_found` or `denied`). This keeps `cancel` idempotent across completion races, aligns with bridge retry loops (Section 13.3), and avoids leaking information about other processes' active request IDs.
-4. On platforms where the OS does not expose `peer.pid` (e.g., Windows Named Pipes or BSDs without `LOCAL_PEERPID`), `peer.pid` is `null` and same-user clients share the `(null, target_id)` cancellation scope.
+4. On platforms without a peer PID, same-user clients share the `(null, target_id)` cancellation scope. Windows uses the named pipe client PID.
 5. Cancellation is **cooperative**: the Server signals the in-flight `CancelToken`, and the operation handler SHOULD check cancellation promptly, clean up child processes or domain state, and return `Response` with `error.code = "cancelled"`.
-6. On Unix, Servers SHOULD also detect abrupt client disconnects without waiting for outbound writes (e.g., non-blocking `poll(2)` checking `POLLHUP | POLLERR | POLLNVAL`, which preserves `SHUT_WR` half-close compatibility) and surface disconnects as cancellation.
+6. Servers SHOULD surface abrupt disconnects as cancellation. Linux supports reading a response after `SHUT_WR`. Portable clients should keep both directions open through the response. See the [transport matrix](tieline-1-reference.md#111-transport-level-same-user-enforcement).
+7. At capacity the Rust server reserves one additional connection for a single cancel frame of at most 4096 bytes within 100 ms. Further overflow may receive `busy`.
+8. Server drop stops admission, signals active calls and disconnects open sessions. `Server::shutdown(timeout)` also waits for connection workers and returns false if their cleanup exceeds the wait. Application handlers must cooperate.
 
 ### 9.3 Handler Fault Isolation
 
@@ -509,11 +525,14 @@ consumers since a crash before saving can repeat delivery.
 
 An expired or future cursor, mismatched epoch, replay on an already subscribed
 connection, or replay on a bus without history returns `invalid_request`.
+The first three cases include `data.reason` of `cursor_expired`, `cursor_future`
+or `stream_reset` respectively. Use `Response::error_reason` or, for Rust
+subscription helpers, `TransportError::error_reason`. Older peers can omit it.
 Reconcile with application state before starting over. Older servers may ignore
 a cursor. Clients requiring replay must verify the acknowledgement fields.
 The Rust helpers `Session::subscribe_from` and `Hub::subscribe_from` check them.
 Keep frames within the negotiated line limit. The replay write budget defaults
-to the bus publish timeout. Unix sockets also enforce write timeouts.
+to the bus publish timeout. Both Unix sockets and Windows pipes enforce write timeouts.
 
 #### 10.1.2 Coordination profile
 
@@ -566,11 +585,12 @@ and other transitions that must remain distinct.
 3. **Session isolation**: `unsubscribe` with `subscription_id` MUST only remove subscriptions owned by the calling Session; a client MUST NOT be able to unsubscribe another Session's subscription ID.
 4. **Per-session deduplication**: If a Session holds multiple subscriptions matching the same published event, the Server MUST deliver that `Event` **at most once** to that Session.
 5. **Monotonic sequence numbers**: When publishing an `Event` with `seq == null`, the bus MUST assign a strictly increasing `u64` sequence number starting at `1`.
-6. **Idle keep-alive & concurrency-slot accounting**: While a Session holds at least one active subscription and the Server is not shutting down, read timeouts (`io_timeout`) on the Server's read loop MUST NOT terminate the Session.
+6. While a Session holds at least one active subscription and the Server is running, idle read timeouts before the first byte of a frame MUST NOT terminate the Session.
    - Because each subscribed Session keeps its connection open, it continues to occupy **1 slot** of `max_concurrent_clients` (default `16`) until the client disconnects, unsubscribes all topics, or fails a publish write.
    - A single Session MAY hold multiple subscriptions (which is why `DEFAULT_MAX_SUBSCRIBERS = 64` exceeds `DEFAULT_MAX_CONCURRENT_CLIENTS = 16`). Servers expecting many simultaneous long-lived subscriber connections alongside request/response traffic SHOULD increase `max_concurrent_clients` accordingly.
 7. **Slow-consumer isolation**: Fan-out writes SHOULD use a bounded per-subscriber write timeout (`DEFAULT_PUBLISH_TIMEOUT = 1s`). Subscribers whose writes fail or time out MUST be marked closed and pruned so they do not stall healthy subscribers.
 8. **Disconnect cleanup**: When a subscribed Session disconnects, all of its subscriptions MUST be removed automatically.
+9. A present `subscription_id` must be a nonnegative integer. Only omission removes all subscriptions. Once removal is acknowledged, queued delivery for the removed subscription must stop.
 
 ---
 

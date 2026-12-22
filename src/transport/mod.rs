@@ -1,13 +1,15 @@
 //! Secure local IPC transport for `tieline` servers and clients.
 //!
-//! Enforces `0700` socket directories, `0600` socket permissions (fail-closed), kernel-level
-//! peer UID/PID verification (`SO_PEERCRED` / `getpeereid`), bounded NDJSON framing, bounded
-//! worker concurrency, persistent client sessions, and multi-tool service discovery.
+//! Creates private Unix socket directories and `0600` sockets, verifies local Unix credentials,
+//! and supports local named pipes on Windows. Both transports use bounded NDJSON framing,
+//! bounded worker concurrency, persistent client sessions, and multi-tool service discovery.
 
 mod client;
 mod discovery;
 mod framing;
 mod server;
+#[cfg(all(unix, feature = "persistence"))]
+pub(crate) use server::recover_endpoint;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
@@ -33,10 +35,10 @@ pub const DEFAULT_MAX_LINE_BYTES: usize = 256 * 1024;
 /// Default maximum concurrent client connections.
 pub const DEFAULT_MAX_CONCURRENT_CLIENTS: usize = 16;
 
-/// Kernel-verified identity of a connected local IPC peer.
+/// Local peer metadata. Windows supplies a process ID only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PeerCred {
-    /// Effective user ID of the peer process.
+    /// Effective Unix user ID. On Windows this is a placeholder zero.
     pub uid: u32,
     /// Process ID of the peer when provided by the OS kernel (e.g. Linux `SO_PEERCRED`).
     pub pid: Option<u32>,
@@ -49,7 +51,7 @@ pub enum TransportError {
     Io(io::Error),
     /// JSON serialization or deserialization error.
     Serde(serde_json::Error),
-    /// Incoming line exceeded the configured byte limit.
+    /// An outgoing or incoming line exceeded the configured byte limit.
     FrameTooLarge(usize),
     /// Peer UID did not match the server's effective UID.
     PeerUnauthorized {

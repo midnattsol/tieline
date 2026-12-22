@@ -3,7 +3,7 @@ use super::*;
 
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Trace {
-    next: u64,
+    pub(super) next: u64,
     pub(super) rows: Records<u64, Value>,
     failures: u64,
     tokens: u64,
@@ -84,7 +84,7 @@ impl Trace {
         }
     }
 
-    pub(super) fn query(&self, who: &Identity, req: &Request) -> ResultData {
+    pub(super) fn query(&self, who: &Identity, req: &Request, mut budget: usize) -> ResultData {
         if req.op == "metrics" {
             return Ok(
                 json!({"writes":self.next,"errors":self.failures,"reported_tokens":self.tokens,"retained":self.rows.len()}),
@@ -101,6 +101,12 @@ impl Trace {
                     .get("correlation")
                     .is_none_or(|v| *v == row["correlation"])
             {
+                let size = crate::protocol::size::json_len(row) + 1;
+                if size > budget {
+                    next = *seq - 1;
+                    break;
+                }
+                budget -= size;
                 rows.push(row);
                 if rows.len() == 100 {
                     next = *seq;

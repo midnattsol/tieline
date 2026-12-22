@@ -35,6 +35,9 @@ impl Conversation {
     ) -> ResultData {
         let mut p = req.params;
         if req.op == "capsule.import" {
+            if crate::protocol::size::json_len(&p["capsule"]) > self.frame_budget.min(240_000) {
+                return Err(invalid("capsule exceeds portable frame limit"));
+            }
             let mut capsule: Capsule = parse(p["capsule"].take())?;
             if capsule.format != "tieline-capsule/1" || !valid(&capsule.task.id) {
                 return Err(invalid("invalid capsule"));
@@ -69,6 +72,9 @@ impl Conversation {
                 return Err(invalid("notes exceed capsule budget"));
             }
             self.notes.insert(id.into(), notes);
+            if task.status.as_deref() == Some("done") {
+                self.finished_tasks.insert(id.into(), registry::now());
+            }
             let (_, task) = self.tasks.get_mut(id).unwrap();
             task.revision += 1;
             out.push(change(&who.session_id, "task.changed", json!({"id":id})));
@@ -85,12 +91,12 @@ impl Conversation {
         };
         if req.op == "capsule.export" {
             let value = json!(capsule);
-            if crate::protocol::size::json_len(&value) > 240000 {
+            if crate::protocol::size::json_len(&value) > self.frame_budget.min(240_000) {
                 return Err(invalid("capsule exceeds portable frame limit"));
             }
             return Ok(value);
         }
-        budget(capsule, &p)
+        budget(capsule, &p, self.frame_budget)
     }
 }
 
@@ -120,7 +126,7 @@ fn priorities(p: &Value) -> Result<(u64, Vec<String>), Response> {
     Ok((level, keys))
 }
 
-fn budget(capsule: Capsule, p: &Value) -> ResultData {
+fn budget(capsule: Capsule, p: &Value, frame_budget: usize) -> ResultData {
     let max = p["max_tokens"]
         .as_u64()
         .unwrap_or(capsule.notes.max_tokens.unwrap_or(1500) as u64);
@@ -135,7 +141,7 @@ fn budget(capsule: Capsule, p: &Value) -> ResultData {
     }
     let mut context = json!({});
     let mut omitted = false;
-    let limit = (max * scale).min(200000) as usize;
+    let limit = ((max * scale).min(200000) as usize).min(frame_budget);
     let mut remaining = limit;
     if remaining < 2 {
         return Err(invalid("budget too small"));

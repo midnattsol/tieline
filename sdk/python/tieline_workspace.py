@@ -1,5 +1,6 @@
 """Reviewed Git transactions. All commands are local and explicitly invoked."""
 import argparse
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -101,6 +102,9 @@ def main():
     root = Path(git(".", "rev-parse", "--show-toplevel"))
     storage = Path(git(root, "rev-parse", "--absolute-git-dir")) / "tieline"
     storage.mkdir(mode=0o700, exist_ok=True)
+    # Serialize the base check and merge across transactions in this checkout.
+    lock = (storage / "workspace.lock").open("a")
+    fcntl.flock(lock, fcntl.LOCK_EX)
     record = storage / (options.id + ".json")
     op = options.op
     head = git(root, "rev-parse", "HEAD")
@@ -127,7 +131,7 @@ def main():
                 parser.error("explicitly supply the validated commit hash")
             if head != base or git(root, "symbolic-ref", "HEAD") != meta["branch"]:
                 parser.error("base changed, review a fresh proposal")
-            git(root, "merge", "--ff-only", tip)
+            git(root, "merge", "--ff-only", "--no-overwrite-ignore", tip)
             print(tip)
 
 

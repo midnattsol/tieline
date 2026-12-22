@@ -6,18 +6,29 @@ use super::*;
 pub struct EventSender {
     pub(super) writer: Arc<Mutex<Box<dyn Write + Send>>>,
     closed: Arc<AtomicBool>,
+    #[cfg(any(unix, windows))]
     pub(super) active_cancel: Arc<cancellation::Active>,
+    #[cfg(not(any(unix, windows)))]
+    active_cancel: CancelToken,
     pub(super) max_line_bytes: usize,
     #[cfg(unix)]
     pub(super) peer_stream: Arc<UnixStream>,
-    #[cfg(unix)]
+    #[cfg(windows)]
+    pub(super) peer_stream: crate::transport::windows::Pipe,
+    #[cfg(any(unix, windows))]
     pub(super) io_timeout: Duration,
 }
 
 impl EventSender {
     #[cfg(windows)]
-    pub(super) fn new<W: Write + Send + 'static>(writer: W, max_line_bytes: usize) -> Self {
+    pub(super) fn new(
+        writer: crate::transport::windows::Pipe,
+        io_timeout: Duration,
+        max_line_bytes: usize,
+    ) -> Self {
         Self {
+            peer_stream: writer.clone(),
+            io_timeout,
             writer: Arc::new(Mutex::new(Box::new(writer))),
             closed: Arc::new(AtomicBool::new(false)),
             active_cancel: Arc::default(),
@@ -44,6 +55,11 @@ impl EventSender {
     /// Returns `true` once the client session has disconnected or closed.
     pub fn is_closed(&self) -> bool {
         let closed = self.closed.load(Ordering::Acquire);
+        #[cfg(windows)]
+        if !closed && self.peer_stream.is_closed() {
+            self.mark_closed();
+            return true;
+        }
         #[cfg(unix)]
         if !closed && is_unix_peer_disconnected(&self.peer_stream) {
             self.mark_closed();
@@ -59,7 +75,10 @@ impl EventSender {
 
     /// Returns a cloneable [`CancelToken`] for the current in-flight request.
     pub fn cancel_token(&self) -> CancelToken {
-        self.active_cancel.token()
+        #[cfg(any(unix, windows))]
+        return self.active_cancel.token();
+        #[cfg(not(any(unix, windows)))]
+        self.active_cancel.clone()
     }
 
     pub(super) fn mark_closed(&self) {
@@ -68,6 +87,8 @@ impl EventSender {
 
     pub(crate) fn disconnect(&self) {
         self.mark_closed();
+        #[cfg(windows)]
+        self.peer_stream.disconnect();
         #[cfg(unix)]
         {
             let _ = self.peer_stream.shutdown(std::net::Shutdown::Both);
@@ -80,13 +101,13 @@ impl EventSender {
 
     /// Pushes a single NDJSON [`Event`] frame to the connected client.
     pub fn send(&self, event: &Event) -> Result<(), TransportError> {
-        self.send_inner(event, None, None)
+        self.send_inner(event, None, None, None)
     }
 
-    /// Pushes a single NDJSON [`Event`] frame with a bounded write timeout (Unix sockets),
+    /// Pushes a single NDJSON [`Event`] frame with a bounded write timeout,
     /// preventing slow or stalled consumers from blocking fan-out publishers.
     pub fn send_timeout(&self, event: &Event, timeout: Duration) -> Result<(), TransportError> {
-        self.send_inner(event, Some(timeout), None)
+        self.send_inner(event, Some(timeout), None, None)
     }
 
     pub(crate) fn send_published(
@@ -94,8 +115,9 @@ impl EventSender {
         event: &Event,
         timeout: Duration,
         encoded: Option<&std::sync::OnceLock<Vec<u8>>>,
+        active: &AtomicBool,
     ) -> Result<(), TransportError> {
-        self.send_inner(event, Some(timeout), encoded)
+        self.send_inner(event, Some(timeout), encoded, Some(active))
     }
 
     fn send_inner(
@@ -103,6 +125,7 @@ impl EventSender {
         event: &Event,
         timeout: Option<Duration>,
         encoded: Option<&std::sync::OnceLock<Vec<u8>>>,
+        active: Option<&AtomicBool>,
     ) -> Result<(), TransportError> {
         if self.is_closed() {
             return Err(TransportError::Io(io::Error::new(
@@ -114,14 +137,19 @@ impl EventSender {
             .writer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The unsubscribe acknowledgement uses this writer too. A delivery
+        // is either fully before that acknowledgement or suppressed here.
+        if active.is_some_and(|a| !a.load(Ordering::Acquire)) {
+            return Ok(());
+        }
         if self.closed.load(Ordering::Acquire) {
             return Err(io::Error::from(io::ErrorKind::BrokenPipe).into());
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if let Some(override_dur) = timeout {
             let _ = self.peer_stream.set_write_timeout(Some(override_dur));
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         let _ = timeout;
         let res = if let Some(cache) = encoded {
             let frame = cache.get_or_init(|| {
@@ -133,7 +161,7 @@ impl EventSender {
         } else {
             write_bounded_frame(&mut *w, event, self.max_line_bytes)
         };
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if timeout.is_some() {
             let _ = self.peer_stream.set_write_timeout(Some(self.io_timeout));
         }
@@ -143,10 +171,12 @@ impl EventSender {
         res
     }
 
+    #[cfg(any(unix, windows))]
     pub(super) fn send_response(&self, resp: &Response) -> Result<(), TransportError> {
         self.send_response_using(resp, &mut Vec::new())
     }
 
+    #[cfg(any(unix, windows))]
     pub(super) fn send_response_using(
         &self,
         resp: &Response,
@@ -189,19 +219,25 @@ fn is_unix_peer_disconnected(stream: &UnixStream) -> bool {
     if pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
         return true;
     }
-    // Darwin may report EOF as readability alone. Peek without consuming
-    // a queued request or blocking if a concurrent reader drained it.
-    if pfd.revents & libc::POLLIN == 0 {
-        return false;
+    // On Linux an empty peek also means SHUT_WR, which still permits replies.
+    #[cfg(not(target_os = "macos"))]
+    return false;
+    #[cfg(target_os = "macos")]
+    {
+        // Darwin may report EOF as readability alone. Peek without consuming
+        // a queued request or blocking if a concurrent reader drained it.
+        if pfd.revents & libc::POLLIN == 0 {
+            return false;
+        }
+        let mut byte = 0u8;
+        let n = unsafe {
+            libc::recv(
+                pfd.fd,
+                (&raw mut byte).cast(),
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        n == 0
     }
-    let mut byte = 0u8;
-    let n = unsafe {
-        libc::recv(
-            pfd.fd,
-            (&raw mut byte).cast(),
-            1,
-            libc::MSG_PEEK | libc::MSG_DONTWAIT,
-        )
-    };
-    n == 0
 }

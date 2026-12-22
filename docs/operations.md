@@ -41,7 +41,9 @@ Use the fence returned by the claim. The following rules apply.
 - Enqueue uses the job ID as its deduplication key. Changing the specification
   under the same ID fails. Dependencies must already exist and must finish
   successfully. A dead dependency blocks its dependents until it is retried.
-- Claim selects the highest priority eligible job. Supply `id` to target one.
+- Claim selects the highest priority eligible job. Equal priorities use
+  durable enqueue order. An explicit `task.retry` puts a dead job at the
+  end of its priority group. Supply `id` to target one.
   Workers must have all required capabilities in a live registration.
   No eligible work returns `not_found`. At most eight jobs run per session
   and two per agent. A stable optional `key` replays the same active claim
@@ -58,10 +60,39 @@ Use the fence returned by the claim. The following rules apply.
 - The daemon coordinates claims. A worker runs the actual job. Execution is
   at least once under retries. Protect external side effects with idempotent
   operations. Queued tasks cannot also be reassigned with `handoff`.
-- `maintenance.prune` takes a UTC `before_ms` cutoff. It removes the caller's
-  completed or dead jobs without dependents, delivered informational messages
-  and unfinished resource uploads up to the cutoff. Questions and answers
-  remain linked. Pruning releases deduplication keys. Avoid reusing IDs.
+
+## Retention
+
+`maintenance.prune` takes an inclusive UTC cutoff in Unix milliseconds.
+It removes the caller's completed or dead jobs without dependents, delivered
+informational messages and unfinished uploads up to the cutoff, plus eligible
+past-deadline grants. These defaults also apply when adding any flag below.
+
+Ordinary pruning also archives resolved pairs when the caller asked the
+question, acknowledged its answer and both messages were created by the
+cutoff. The pair leaves active quotas together. `agent.get`, receipts,
+generations, access checks and duplicate detection continue to work.
+The archive holds up to the configured per-collection limit in messages and
+16 MiB of UTF-8 message text per session. A pair that does not fit remains
+active. No earlier pair is evicted. The result reports the number of messages
+moved in `archived` and sets `archive_full` if any eligible pair did not fit.
+`messages` counts actual removals only.
+
+| Opt-in flag | Additional records retired |
+| --- | --- |
+| `answered` | Delete eligible question and answer pairs belonging to the asker from both the active set and the archive. |
+| `closed_handoffs` | The caller's accepted, declined, cancelled and stale offers by last stored update. |
+| `done_tasks` | The caller's completed manual tasks and their notes, unless an offer or a linked lease still refers to them. |
+| `sealed_resources` | The caller's sealed resources with no remaining reference in notes, offers or grants. |
+
+```json
+{"op":"maintenance.prune","params":{"session_id":"project","before_ms":1700000000000,"answered":true,"closed_handoffs":true}}
+```
+
+Choose a cutoff older than the retry window and export anything you still
+need. Removing records releases deduplication keys. Keep IDs unique and
+include generation checks when acting on historical notifications. Pruning
+does not erase copies in replay, backups or external systems.
 
 ## Portable context
 
@@ -97,7 +128,8 @@ grants, leases, ownership, queue claims and full conversation logs. References
 are inert strings and referenced content stays at its source. Review free text
 for secrets before sharing. Import refuses an existing task ID and starts an
 active task at revision one under the importing identity. The export limit
-is 240000 serialized bytes. Treat file names and free text as untrusted data.
+is 240000 serialized bytes, further limited by the configured frame budget.
+Treat file names and free text as untrusted data.
 
 ## Mailbox and activation
 
@@ -112,12 +144,19 @@ variables from the child. Exit zero confirms delivery for messages. It never
 automatically accepts a transfer or answers a question. Without an executable
 it prints notifications without acknowledging them. The default kinds are
 question, blocked, answer, handoff and done. Use `--kinds` with a comma-separated
-list and repeat `--allow-from` to restrict senders.
+list and repeat `--allow-from` to restrict senders. Include `grant` explicitly
+to reconcile pending owner decisions through `grant.list` and `grant.get`.
+The listener rechecks the sender, kind, current status and generation or
+grant revision. A pruned historical item triggers fresh reconciliation before
+advancing the cursor. A missing item during a pending scan is skipped.
+Changing kinds, the sender allowlist or whether an adapter is enabled causes
+a pending scan on the next start, even with no new events. The first use of
+an older checkpoint preserves its cursor and records the current filters.
 
 A failed adapter gets three attempts with a 60-second timeout each. Inspect
 `failed-*.json` in the private directory after exhaustion. To retry a failed
 delivery, verify its current status and pass the saved frame to the trusted
-adapter. Consumers should deduplicate by message ID and kind because a crash
+adapter. Consumers should deduplicate by message ID, generation and kind because a crash
 between execution and acknowledgement can cause a repeat.
 
 For an existing session, see [explicit session resume](wake.md#resume-an-existing-provider-session).
@@ -150,7 +189,10 @@ tieline-workspace rollback parser
 ```
 
 Commit requires a clean checkout, unchanged base and branch, exact validated
-hash and a fast-forward. A competing update requires a fresh review. Rollback
+hash and a fast-forward. The helper serializes transactions per checkout and
+passes `--no-overwrite-ignore` to Git. A tracked addition that collides with
+a local ignored file stops integration. Other Git clients do not take the
+helper's lock. A competing update requires a fresh review. Rollback
 removes a clean transaction worktree and archives the proposed commit under
 `refs/tieline/archive/`. It refuses unreviewed changes and ignored files.
 Preserve or remove build outputs before cleanup. Rollback never undoes
@@ -168,6 +210,16 @@ only to the actor. No message bodies are logged. `_meta.correlation` and
 processing before persistence. `metrics` reports write attempts, errors and
 caller-reported token counts. Reads and unauthenticated requests are excluded.
 
+`metrics.data.capacity` includes active `messages`, `archived_messages`,
+`archived_text_bytes`, `archive_text_limit`, other collection counts, the
+per-collection limit, reserved answer slots and resource bytes. Add `"sizes":true` for
+`session_json_bytes`. It serializes the session for sizing and can be costly.
+Add `"timings":true` on a persistent server for `commits`, a rolling window
+of up to 256 samples per session. Check `lock_wait_us`, `wal_bytes`, `sync_us`,
+`append_us` and `checkpoint_requested_us` for sample count, p50, p99 and max.
+The last group measures commits requesting a checkpoint. The asynchronous
+worker may still be running after the reply.
+
 ## Reproduce the checks
 
 ```sh
@@ -177,6 +229,8 @@ python3 -B sdk/conformance.py
 python3 -B sdk/check_workflows.py
 cargo build --release --features persistence
 python3 -B sdk/benchmark.py 4 500
+python3 -B sdk/benchmark_checkpoints.py --rounds 5
+cargo run --quiet --example mcp_catalog --features mcp-bridge
 ```
 
 The benchmark uses a new Unix socket per call and includes Python overhead.
@@ -196,3 +250,34 @@ On Linux x86-64, three alternating runs per build with four workers and
 A separate 2000-write run reached 6195 calls/s with a 1.32 ms p95.
 Storage, payload sizes and checkpoint costs affect these results. The
 benchmark measures the local service and client together.
+
+### Checkpoint interference
+
+Pass `--baseline /path/to/older/tieline` to alternate two release binaries.
+Each run writes a resource in session A and 320 pings in B, opening a new
+socket per request. It waits for the final checkpoint and checks both
+sessions after restart. With an 8 MiB resource, the following medians came
+from five runs per build on one Linux x86-64 host.
+
+| Session B, milliseconds | Synchronous at `8c69317` | Background |
+| --- | ---: | ---: |
+| Ordinary write median | 0.306 | 0.254 |
+| All writes p99 | 17.635 | 0.737 |
+| Maximum per run | 18.662 | 1.291 |
+| Time after last reply to confirm compaction | 0.518 | 38.138 |
+
+The last row includes a metrics call and waiting for an empty journal.
+This work moved off the response path. Every acknowledged mutation still
+requires a synced journal write. The control with an empty resource gave
+0.363 ms and 0.398 ms for ordinary writes, respectively. Results depend on
+the machine and storage.
+
+### MCP catalog
+
+The example emits `initialize` and `tools/list` responses for three synthetic
+services with 20 operations each. Join `result.instructions` and the two
+`result.tools[].description` strings with LF. With `gpt-tokenizer` 3.4.0
+and `o200k_base` this fixture went from 20,256 bytes and 5,250 tokens at
+`8c69317` to 1,706 bytes and 590 tokens. Complete JSON-RPC frames with LF
+went from 22,239 to 3,561 bytes. Schema lookups, subsequent calls and the
+host's prompt formatting have their own costs.

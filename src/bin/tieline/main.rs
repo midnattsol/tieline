@@ -106,12 +106,15 @@ fn call(
         req.token = token;
     }
     let timeout = Duration::from_millis(req.timeout_ms.unwrap_or(30000).min(600000) + 2000);
-    let result = Client::new(inspect::resolve(target)?)
-        .with_timeout(timeout)
-        .call(&req)
-        .map_err(|e| {
-            format!("Cannot call {target:?} ({e}). Run 'tieline discover' to check the target.")
-        })?;
+    let client = Client::new(inspect::resolve(target)?).with_timeout(timeout);
+    let result = if cmd == "describe" {
+        client.describe(&req)
+    } else {
+        client.call(&req)
+    }
+    .map_err(|e| {
+        format!("Cannot call {target:?} ({e}). Run 'tieline discover' to check the target.")
+    })?;
     output.reply(result, cmd == "describe")
 }
 

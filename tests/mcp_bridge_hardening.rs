@@ -345,3 +345,63 @@ fn run_mcp_stdio_immediate_and_queued_notifications_cancelled_do_not_race() {
 
 #[path = "mcp_bridge_hardening/tools.rs"]
 mod tools;
+
+#[test]
+fn wait_does_not_block_independent_service_or_cancellation() {
+    let dir = TestDir::new("tl-stdio-services");
+    let (begin, started) = std::sync::mpsc::channel();
+    let mut servers = Vec::new();
+    for tool in ["slow", "fast"] {
+        let sock = dir
+            .path()
+            .join(format!("{tool}-{}.sock", std::process::id()));
+        let manifest = Manifest::new(tool, "1", vec![make_op("read", OpEffect::ReadOnly, true)]);
+        let begin = begin.clone();
+        let server = Server::bind_streaming(ServerConfig::new(sock), move |req, _, events| {
+            if req.op == "describe" {
+                return Response::ok(json!(manifest));
+            }
+            if tool == "slow" {
+                begin.send(()).unwrap();
+                for _ in 0..300 {
+                    if events.is_cancelled() {
+                        return Response::err(ErrorCode::Cancelled, "stopped");
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+            Response::ok(json!(tool))
+        })
+        .unwrap();
+        servers.push(server);
+    }
+    let mut child = spawn_mcp_stdio_child(dir.path());
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let request = |id, service| {
+        json!({"jsonrpc":"2.0","method":"tools/call","id":id,
+        "params":{"name":"tieline_read","arguments":{"service":service,"op":"read"}}})
+    };
+    writeln!(input, "{}", request(1, "slow")).unwrap();
+    started.recv_timeout(Duration::from_secs(2)).unwrap();
+    for duplicate in [
+        request(1, "fast"),
+        json!({"jsonrpc":"2.0","method":"ping","id":1}),
+    ] {
+        writeln!(input, "{duplicate}").unwrap();
+        let error = read_next_json_line(&mut output);
+        assert!(error["id"].is_null());
+        assert_eq!(error["error"]["code"], -32600);
+    }
+    writeln!(input, "{}", request(2, "fast")).unwrap();
+    assert_eq!(read_next_json_line(&mut output)["id"], 2);
+    writeln!(
+        input,
+        "{}",
+        json!({"method":"notifications/cancelled","params":{"requestId":1}})
+    )
+    .unwrap();
+    assert_cancelled_tool_response(&read_next_json_line(&mut output), 1, "independent service");
+    drop(input);
+    assert!(child.wait().unwrap().success());
+}

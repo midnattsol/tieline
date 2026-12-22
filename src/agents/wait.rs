@@ -24,6 +24,17 @@ pub(super) fn context<'a>(
 }
 
 impl State {
+    pub(super) fn cursor_error(&self, cursor: u64) -> Response {
+        Response::resume_error(
+            "cursor outside retained history",
+            if cursor > self.head {
+                "cursor_future"
+            } else {
+                "cursor_expired"
+            },
+        )
+    }
+
     // Both wait variants must reject gaps before indexing the retained window.
     pub(super) fn events_after(
         &self,
@@ -51,7 +62,7 @@ impl Runtime {
         let mut state = self.state.lock().unwrap();
         let mut cursor = req.cursor.unwrap_or(state.head);
         if req.params.get("epoch").is_some_and(|e| e != &state.epoch) {
-            return Err(invalid("stream reset"));
+            return Err(Response::resume_error("stream reset", "stream_reset"));
         }
         let topics: Vec<_> = any
             .iter()
@@ -71,17 +82,19 @@ impl Runtime {
             })
             .collect();
         loop {
-            if state.failed {
+            if self.failed(&state) {
                 return Err(unavailable());
             }
             wait.check_cancelled()?;
             // Match in sequence order so advancing the returned cursor cannot
             // skip an earlier frame matched by a lower-priority alternative.
             if !topics.is_empty() {
+                if self.history == 0 {
+                    return Err(invalid("event history unavailable"));
+                }
                 let events = state
                     .events_after(cursor)
-                    .filter(|_| self.history > 0)
-                    .ok_or_else(|| invalid("event history unavailable"))?;
+                    .ok_or_else(|| state.cursor_error(cursor))?;
                 for frame in events {
                     if let Some((index, _)) = topics.iter().find(|(_, topic)| *topic == frame.event)
                     {

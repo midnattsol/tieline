@@ -4,9 +4,10 @@ fn handle_hub_meta_op(hub: &Hub, id: &Value, op: &str) -> Value {
     if op == "refresh" {
         hub.refresh();
     }
-    let list: Vec<Value> = hub
-        .services()
-        .into_iter()
+    let services = hub.services();
+    let mut budget = 32 * 1024;
+    let list: Vec<Value> = services
+        .iter()
         .map(|s| {
             json!({
                 "id": s.id,
@@ -15,11 +16,19 @@ fn handle_hub_meta_op(hub: &Hub, id: &Value, op: &str) -> Value {
                 "workspace": s.manifest.workspace,
             })
         })
+        .take_while(|item| {
+            let size = crate::protocol::size::json_len(item) + 1;
+            if size > budget {
+                return false;
+            }
+            budget -= size;
+            true
+        })
         .collect();
     let text = serde_json::to_string(&json!({
         "ok": true,
         "services": list,
-        "instructions": hub.compact_instructions(),
+        "truncated": list.len() < services.len(),
     }))
     .unwrap_or_default();
     json!({
@@ -70,36 +79,52 @@ where
             "cancelled by client",
         );
     }
-    if let Some(early) = preflight_tool_call(hub, id, kind, service, op, tieline_req_id) {
-        return early;
-    }
-
     let tieline_req = match tool_request(id, args, op, tieline_req_id) {
         Ok(req) => req,
         Err(err) => return err,
     };
+    if let Some(early) = preflight_tool_call(hub, id, kind, service, op, tieline_req_id) {
+        return early;
+    }
     let client_timeout = tieline_req
         .timeout_ms
         .map(|ms| Duration::from_millis(ms.min(600_000)).saturating_add(Duration::from_secs(2)))
         .unwrap_or_else(|| hub.timeout().max(Duration::from_secs(62)));
 
-    if let Some(slot) = cancel_slot {
-        if let Some(sock) = hub.socket_for(service) {
-            *slot.target.lock().unwrap_or_else(PoisonError::into_inner) =
-                Some((sock, tieline_req_id));
-        }
-        if slot.cancelled.load(Ordering::SeqCst) {
-            return tool_err_json(
-                id,
-                tieline_req_id,
-                ErrorCode::Cancelled,
-                "cancelled by client",
-            );
-        }
+    let mut cancelled = false;
+    let tieline_resp = hub.call_with_events(
+        service,
+        &tieline_req,
+        client_timeout,
+        |svc, req, spec| {
+            // Validate and cancel the exact endpoint selected for this call,
+            // even if the cached catalog is refreshed concurrently.
+            if kind == ToolKind::Read
+                && spec.map_or_else(|| !matches!(op, "describe" | "ping"), OpSpec::is_write)
+            {
+                return Err(format!("operation '{service}.{op}' denied in tieline_read"));
+            }
+            authorize(svc, req, spec)?;
+            if let Some(slot) = cancel_slot {
+                *slot.target.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some((svc.endpoint.socket_path.clone(), tieline_req_id));
+                if slot.cancelled.load(Ordering::SeqCst) {
+                    cancelled = true;
+                    return Err("cancelled by client".into());
+                }
+            }
+            Ok(())
+        },
+        on_event,
+    );
+    if cancelled {
+        return tool_err_json(
+            id,
+            tieline_req_id,
+            ErrorCode::Cancelled,
+            "cancelled by client",
+        );
     }
-
-    let tieline_resp =
-        hub.call_with_events(service, &tieline_req, client_timeout, authorize, on_event);
     tool_result_json(id, &tieline_resp)
 }
 
@@ -132,32 +157,27 @@ fn preflight_tool_call(
             ),
         });
     }
-    if hub.find(service).is_none() {
-        hub.refresh();
-    }
-    if kind == ToolKind::Read
-        && !matches!(op, "describe" | "ping")
-        && let Some(svc) = hub.find(service)
-        && !svc
-            .manifest
-            .ops
-            .iter()
-            .find(|o| o.op == op)
-            .is_some_and(|s| !s.is_write())
+    if hub
+        .resolve(service)
+        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
     {
-        return Some(tool_err_json(
-            id,
-            tieline_req_id,
-            ErrorCode::Denied,
-            format!(
-                "operation '{service}.{op}' denied in tieline_read: only read-only ops are allowed"
-            ),
-        ));
+        hub.refresh();
     }
     None
 }
 
 fn tool_request(id: &Value, args: &Value, op: &str, tieline_req_id: u64) -> Result<Request, Value> {
+    if args.get("params").is_some_and(|p| !p.is_object())
+        || ["cursor", "max_bytes", "timeout_ms"]
+            .iter()
+            .any(|key| args.get(key).is_some_and(|v| !v.is_u64()))
+    {
+        return Err(jsonrpc_err(
+            id,
+            -32602,
+            "invalid parameters or budget".into(),
+        ));
+    }
     let op_params = args.get("params").cloned().unwrap_or_else(|| json!({}));
     let mut tieline_req = Request::new(op, op_params).with_id(tieline_req_id);
     if let Some(key) = args.get("idempotency_key") {
@@ -174,7 +194,9 @@ fn tool_request(id: &Value, args: &Value, op: &str, tieline_req_id: u64) -> Resu
         tieline_req = tieline_req.with_cursor(c);
     }
     if let Some(mb) = args.get("max_bytes").and_then(Value::as_u64) {
-        tieline_req = tieline_req.with_max_bytes(mb as usize);
+        tieline_req = tieline_req.with_max_bytes(
+            usize::try_from(mb).map_err(|_| jsonrpc_err(id, -32602, "invalid max_bytes".into()))?,
+        );
     }
     if let Some(ms) = args.get("timeout_ms").and_then(Value::as_u64) {
         tieline_req = tieline_req.with_timeout_ms(ms.min(600_000));

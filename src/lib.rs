@@ -7,8 +7,8 @@
 //! - **Delta cursors & byte budgets** (`cursor` + `max_bytes`) so agents never re-read stale output.
 //! - **Cooperative cancellation & push streaming** (`CancelToken`, `EventSender`, `Session`).
 //! - **Per-resource capability grants** (`ReadOnly` / `ReadWrite`, TTL, constant-time tokens, PID binding).
-//! - **Hardened local transport** (`0700`/`0600` Unix sockets + `SO_PEERCRED` / `getpeereid`,
-//!   and Windows Named Pipes).
+//! - **Local transport** (private new directories and `0600` sockets on Unix,
+//!   local named pipes with client PIDs on Windows).
 //! - **Multi-service [`Hub`]** router + optional **`mcp-bridge`** feature (`tieline_read` / `tieline_write`).
 //! - **Topic-filtered pub-sub [`EventBus`]** (`subscribe` / `unsubscribe` + push [`Event`] fan-out).
 
@@ -46,6 +46,7 @@ pub use transport::{
 pub use wait::WaitContext;
 
 // Opaque generation for replay epochs and access decisions. Never a credential.
+#[cfg(any(unix, windows, feature = "agents"))]
 fn new_generation() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1);

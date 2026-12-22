@@ -155,7 +155,7 @@ fn describe(
     let mut session = client.connect_session()?;
     let mut request = Request::new("describe", json!({})).with_id(1);
     request.token = token.map(str::to_owned);
-    let manifest = read_description(session.call(&request)?)?;
+    let manifest = read_description(session.describe(&request)?)?;
     let bytes = session.last_frame_bytes();
     let latency = start.elapsed().as_micros();
     let advertised = manifest.capabilities()?;
@@ -171,7 +171,7 @@ fn describe(
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos() as u64
             % (1 << 52);
-        let second = read_description(session.call(&request.with_id(completed_id))?)?;
+        let second = read_description(session.describe(&request.with_id(completed_id))?)?;
         if second.tool != manifest.tool || second.version != manifest.version {
             return Err("inconsistent service identity".into());
         }
@@ -277,6 +277,10 @@ fn probe_limit(client: &Client, limit: usize, token: Option<&str>) -> Result<()>
     if limit > 1024 * 1024 {
         return Err("probe limited to 1 MiB frames".into());
     }
+    // Both probes must reach the fixture, including the deliberately oversized one.
+    let client = Client::new(client.socket_path())
+        .with_timeout(Duration::from_secs(3))
+        .with_max_line_bytes(limit + 1);
     let mut req = Request::new("describe", json!({"pad":""}));
     req.token = token.map(str::to_owned);
     let extra = limit

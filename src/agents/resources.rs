@@ -130,7 +130,13 @@ impl Conversation {
             .ok_or_else(missing)?;
         let mut data = r.info(key);
         if req.op == "resource.read" {
-            let budget = req.max_bytes.unwrap_or(4096).min(32768);
+            // An ASCII control byte can expand to six bytes in a JSON string.
+            // Only the delta wrapper and its two cursors remain after the
+            // actual metadata. Charging the full event reserve a second time
+            // could make an accepted, heavily escaped summary unreadable.
+            let escaped = (self.frame_budget + server::ENVELOPE)
+                .saturating_sub(256 + crate::protocol::size::json_len(&data));
+            let budget = req.max_bytes.unwrap_or(4096).min(32768).min(escaped / 6);
             if budget == 0 && req.cursor.unwrap_or(0) < r.text.len() as u64 {
                 return Err(invalid("budget too small for next character"));
             }

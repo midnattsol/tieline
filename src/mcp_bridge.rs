@@ -2,7 +2,7 @@
 //!
 //! Projects a [`Hub`] as `tieline_read` (`readOnlyHint: true`) and `tieline_write`
 //! (`readOnlyHint: false`) MCP tools with optional legacy `tieline_call` support,
-//! embedded [`Hub::compact_instructions`] in `initialize` and `tools/list`,
+//! bounded service and operation names in `initialize` and `tools/list`,
 //! `notifications/progress` forwarding, and `notifications/cancelled` propagation.
 
 use std::collections::HashMap;
@@ -34,8 +34,13 @@ enum ToolKind {
     Legacy,
 }
 
+const WORKERS: usize = 4;
+const QUEUE_DEPTH: usize = 8;
+
 #[derive(Default)]
 struct CancelSlot {
+    service: String,
+    worker: usize,
     cancelled: AtomicBool,
     finished: AtomicBool,
     target: Mutex<Option<(PathBuf, u64)>>,
@@ -67,7 +72,7 @@ impl Drop for ActiveCallGuard {
 struct ToolCallTask {
     id: Value,
     params: Value,
-    slot: Arc<CancelSlot>,
+    guard: ActiveCallGuard,
 }
 
 /// Processes a single NDJSON MCP JSON-RPC 2.0 request line against `hub` and an optional
@@ -90,6 +95,9 @@ pub fn handle_mcp_line_with_config<F>(
 where
     F: FnMut(&HubService, &Request, Option<&OpSpec>) -> Result<(), String>,
 {
+    if line.len() > DEFAULT_MAX_LINE_BYTES {
+        return Some(jsonrpc_err(&Value::Null, -32600, "frame too large".into()).to_string());
+    }
     let req: Value = match serde_json::from_str(line.trim()) {
         Ok(v) => v,
         Err(e) => {
@@ -131,69 +139,124 @@ where
     run_mcp_io(hub, io::stdin(), io::stdout(), config, authorize)
 }
 
+type Queue = mpsc::SyncSender<ToolCallTask>;
+
 fn run_mcp_io<R, W, F>(
     hub: &Hub,
     reader: R,
     writer: W,
     config: McpBridgeConfig,
-    mut authorize: F,
+    authorize: F,
 ) -> io::Result<()>
 where
     R: io::Read,
     W: io::Write + Send,
     F: FnMut(&HubService, &Request, Option<&OpSpec>) -> Result<(), String> + Send,
 {
-    let stdout = Arc::new(Mutex::new(writer));
-    let active_calls: ActiveCalls = Arc::new(Mutex::new(HashMap::new()));
-    let (tx, rx) = mpsc::channel::<ToolCallTask>();
-
+    let stdout = Mutex::new(writer);
+    let authorize = Mutex::new(authorize);
+    let active_calls = Arc::new(Mutex::new(HashMap::new()));
     std::thread::scope(|scope| {
-        let out_worker = Arc::clone(&stdout);
-        let active_worker = Arc::clone(&active_calls);
-        let worker = scope.spawn(move || -> io::Result<()> {
-            while let Ok(task) = rx.recv() {
-                let _guard = ActiveCallGuard {
-                    active_calls: Arc::clone(&active_worker),
-                    key: task.id.to_string(),
-                    slot: Arc::clone(&task.slot),
-                };
-                let progress_token = task.params.pointer("/_meta/progressToken").cloned();
-                let reply = execute_tools_call(
-                    hub,
-                    &task.id,
-                    &task.params,
-                    config,
-                    &mut authorize,
-                    Some(&task.slot),
-                    |ev| {
-                        if let Some(ref tok) = progress_token
-                            && let Some(note) = format_progress_notification(tok, &ev)
-                        {
-                            let _ = write_json_line(&out_worker, &note.to_string());
-                        }
-                    },
-                );
-                write_json_line(&out_worker, &reply.to_string())?;
-            }
-            Ok(())
-        });
-
-        let reader_res = read_mcp_loop(hub, reader, &stdout, &active_calls, &tx, config, scope);
-        drop(tx);
-        let worker_res = worker
-            .join()
-            .map_err(|_| io::Error::other("mcp worker thread panicked"))?;
-        reader_res?;
-        worker_res
+        let mut queues = Vec::new();
+        let mut workers = Vec::new();
+        for _ in 0..WORKERS {
+            let (tx, rx) = mpsc::sync_channel::<ToolCallTask>(QUEUE_DEPTH);
+            queues.push(tx);
+            let out = &stdout;
+            let auth = &authorize;
+            workers.push(scope.spawn(move || {
+                for task in rx {
+                    let token = task.params.pointer("/_meta/progressToken");
+                    let reply = execute_tools_call(
+                        hub,
+                        &task.id,
+                        &task.params,
+                        config,
+                        &mut |svc, req, op| auth.lock().unwrap()(svc, req, op),
+                        Some(&task.guard.slot),
+                        |ev| {
+                            if let Some(tok) = token
+                                && let Some(note) = format_progress_notification(tok, &ev)
+                            {
+                                let _ = write_json_line(out, &note.to_string());
+                            }
+                        },
+                    );
+                    write_json_line(out, &reply.to_string())?;
+                }
+                Ok::<_, io::Error>(())
+            }));
+        }
+        let result = read_mcp_loop(hub, reader, &stdout, &active_calls, &queues, config, scope);
+        drop(queues);
+        for worker in workers {
+            worker
+                .join()
+                .map_err(|_| io::Error::other("mcp worker thread panicked"))??;
+        }
+        result
     })
+}
+
+// Preserve request order for each service name. Independent services can
+// progress concurrently and the reader remains free to handle cancellations.
+fn admit(
+    active: &ActiveCalls,
+    queues: &[Queue],
+    id: Value,
+    params: Value,
+) -> io::Result<Option<Value>> {
+    let service = params
+        .pointer("/arguments/service")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let mut calls = active.lock().unwrap_or_else(PoisonError::into_inner);
+    let key = id.to_string();
+    if calls.contains_key(&key) {
+        return Ok(Some(jsonrpc_err(
+            &Value::Null,
+            -32600,
+            "duplicate active request id".into(),
+        )));
+    }
+    let mut loads = [0; WORKERS];
+    for slot in calls.values() {
+        loads[slot.worker] += 1;
+    }
+    let worker = calls.values().find(|c| c.service == service).map_or_else(
+        || (0..queues.len()).min_by_key(|i| loads[*i]).unwrap(),
+        |c| c.worker,
+    );
+    let slot = Arc::new(CancelSlot {
+        service: service.into(),
+        worker,
+        ..CancelSlot::default()
+    });
+    calls.insert(key.clone(), slot.clone());
+    drop(calls);
+    let guard = ActiveCallGuard {
+        active_calls: active.clone(),
+        key,
+        slot,
+    };
+    match queues[worker].try_send(ToolCallTask { id, params, guard }) {
+        Ok(()) => Ok(None),
+        Err(mpsc::TrySendError::Full(task)) => Ok(Some(tool_err_json(
+            &task.id,
+            NEXT_MCP_TIELINE_REQ_ID.fetch_add(1, Ordering::Relaxed),
+            ErrorCode::Busy,
+            "bridge queue full",
+        ))),
+        Err(mpsc::TrySendError::Disconnected(_)) => Err(io::Error::other("mcp worker stopped")),
+    }
 }
 
 fn read_mcp_loop<'scope, 'env, R, W>(
     hub: &Hub,
     reader: R,
-    stdout: &Arc<Mutex<W>>,
+    stdout: &Mutex<W>,
     active_calls: &ActiveCalls,
-    tx: &mpsc::Sender<ToolCallTask>,
+    queues: &[Queue],
     config: McpBridgeConfig,
     scope: &'scope std::thread::Scope<'scope, 'env>,
 ) -> io::Result<()>
@@ -227,12 +290,17 @@ where
                 };
                 if method == "tools/call" {
                     let params = req.get("params").cloned().unwrap_or(Value::Null);
-                    let slot = Arc::new(CancelSlot::default());
-                    active_calls
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .insert(id.to_string(), Arc::clone(&slot));
-                    let _ = tx.send(ToolCallTask { id, params, slot });
+                    if let Some(reply) = admit(active_calls, queues, id, params)? {
+                        write_json_line(stdout, &reply.to_string())?;
+                    }
+                } else if active_calls
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .contains_key(&id.to_string())
+                {
+                    let reply =
+                        jsonrpc_err(&Value::Null, -32600, "duplicate active request id".into());
+                    write_json_line(stdout, &reply.to_string())?;
                 } else {
                     let resp = handle_non_call_method(hub, &id, method, config);
                     write_json_line(stdout, &resp.to_string())?;
@@ -243,6 +311,7 @@ where
                 let err = jsonrpc_err(&Value::Null, -32600, format!("frame exceeds {limit} bytes"))
                     .to_string();
                 write_json_line(stdout, &err)?;
+                break;
             }
             Err(TransportError::Io(e)) => return Err(e),
             Err(e) => return Err(io::Error::other(e.to_string())),
@@ -267,7 +336,9 @@ fn cancel_active_call<'scope, 'env>(
     else {
         return;
     };
-    slot.cancelled.store(true, Ordering::SeqCst);
+    if slot.cancelled.swap(true, Ordering::SeqCst) {
+        return;
+    }
     let target = slot
         .target
         .lock()
@@ -279,12 +350,17 @@ fn cancel_active_call<'scope, 'env>(
 }
 
 fn dispatch_cancel_with_retry(slot: &CancelSlot, socket_path: &Path, tieline_req_id: u64) {
+    let start = std::time::Instant::now();
     for _ in 0..15 {
         if slot.finished.load(Ordering::Acquire) {
             return;
         }
+        let left = Duration::from_secs(2).saturating_sub(start.elapsed());
+        if left.is_zero() {
+            return;
+        }
         if let Ok(resp) = Client::new(socket_path)
-            .with_timeout(Duration::from_secs(2))
+            .with_timeout(left)
             .cancel(tieline_req_id)
             && resp.ok
             && resp
@@ -300,7 +376,7 @@ fn dispatch_cancel_with_retry(slot: &CancelSlot, socket_path: &Path, tieline_req
     }
 }
 
-fn write_json_line<W: io::Write>(out: &Arc<Mutex<W>>, frame: &str) -> io::Result<()> {
+fn write_json_line<W: io::Write>(out: &Mutex<W>, frame: &str) -> io::Result<()> {
     let mut guard = out.lock().unwrap_or_else(PoisonError::into_inner);
     guard.write_all(frame.as_bytes())?;
     guard.write_all(b"\n")?;
@@ -314,3 +390,66 @@ use format::{
 };
 mod tools;
 use tools::execute_tools_call;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_stdio_input_terminates_without_parsing_the_suffix() {
+        let mut bytes = vec![b'x'; DEFAULT_MAX_LINE_BYTES + 1];
+        bytes.extend_from_slice(b"{\"id\":12,\"method\":\"ping\"}\n");
+        let mut reply = Vec::new();
+        run_mcp_io(
+            &Hub::new(),
+            bytes.as_slice(),
+            &mut reply,
+            McpBridgeConfig::default(),
+            |_, _, _| Ok(()),
+        )
+        .unwrap();
+        let reply: Value = serde_json::from_slice(&reply).unwrap();
+        assert_eq!(reply["error"]["code"], -32600);
+    }
+
+    #[test]
+    fn full_queue_keeps_the_original_cancellation_slot_and_releases_capacity() {
+        let active = ActiveCalls::default();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let queues = [tx];
+        let put = |n| {
+            admit(
+                &active,
+                &queues,
+                json!(n),
+                json!({"arguments":{"service":"svc"}}),
+            )
+            .unwrap()
+        };
+        assert!(put(1).is_none());
+        assert_eq!(put(1).unwrap()["error"]["code"], -32600);
+        let busy = put(2).unwrap();
+        let body: Value =
+            serde_json::from_str(busy["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["error"]["code"], "busy");
+        assert_eq!(active.lock().unwrap().len(), 1);
+        std::thread::scope(|scope| {
+            for _ in 0..10 {
+                cancel_active_call(&json!({"params":{"requestId":1}}), &active, scope);
+            }
+        });
+        assert!(
+            rx.try_recv()
+                .unwrap()
+                .guard
+                .slot
+                .cancelled
+                .load(Ordering::Acquire)
+        );
+        assert!(active.lock().unwrap().is_empty());
+        assert!(put(2).is_none());
+        drop(rx);
+        assert!(admit(&active, &queues, json!(3), Value::Null).is_err());
+        assert!(active.lock().unwrap().is_empty());
+    }
+}

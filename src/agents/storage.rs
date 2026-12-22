@@ -2,11 +2,15 @@
 use super::*;
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, BufRead, BufWriter, Write},
+    io::{self, BufRead, BufWriter, Read, Write},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
+mod checkpoint;
+
 pub(super) struct Store {
+    writer: checkpoint::Writer,
     directory: PathBuf,
     _lock: File,
 }
@@ -57,67 +61,119 @@ impl Store {
         let lock = create(&dir.join("writer.lock"), false)?;
         lock.try_lock().map_err(io::Error::other)?;
         Ok(Self {
-            directory: dir.to_owned(),
+            directory: std::path::absolute(dir)?,
+            writer: checkpoint::Writer::default(),
             _lock: lock,
         })
     }
 
-    pub(super) fn load(&self) -> io::Result<Option<State>> {
-        let file = match File::open(self.directory.join("state.json")) {
-            Err(e)
-                if e.kind() == io::ErrorKind::NotFound
-                    && !self.directory.join("updates.wal").exists() =>
-            {
-                return Ok(None);
-            }
-            other => other?,
-        };
-        let state: State =
-            serde_json::from_reader(io::BufReader::new(file)).map_err(io::Error::other)?;
-        let state = self.recover(state)?;
-        if state.version != 1
-            || state.epoch.is_empty()
-            || state.head == u64::MAX
-            || state.events.len() as u64 > state.head
-            || state
-                .events
-                .iter()
-                .rev()
-                .enumerate()
-                .any(|(i, e)| e.seq != Some(state.head - i as u64))
-        {
-            return Err(io::Error::other("invalid checkpoint"));
+    #[cfg(unix)]
+    pub(super) fn recover_socket(&self, path: &Path) -> io::Result<()> {
+        if path.symlink_metadata().is_err() {
+            return Ok(());
         }
-        Ok(Some(state))
+        use std::os::unix::ffi::OsStrExt;
+        let mut lock = File::open(self.directory.join("writer.lock"))?;
+        if let Ok((old, dev, ino)) = serde_json::from_reader::<_, (Vec<u8>, u64, u64)>(&mut lock)
+            && old == std::path::absolute(path)?.as_os_str().as_bytes()
+        {
+            crate::transport::recover_endpoint(path, (dev, ino))?;
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    pub(super) fn remember_socket(&self, path: &Path, (dev, ino): (u64, u64)) -> io::Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        let mut lock = &self._lock;
+        lock.set_len(0)?;
+        serde_json::to_writer(
+            &mut lock,
+            &(std::path::absolute(path)?.as_os_str().as_bytes(), dev, ino),
+        )?;
+        lock.sync_data()
+    }
+
+    pub(super) fn load(&self) -> io::Result<Option<State>> {
+        self.writer.finish()?;
+        let Some(state) = restore(&self.directory, None)? else {
+            return Ok(None);
+        };
+        Ok(Some(State {
+            version: state.version,
+            transaction: state.transaction,
+            journal_required: state.journal_required,
+            epoch: state.epoch,
+            head: state.head,
+            events: state.events,
+            failed: false,
+            sessions: serde_json::from_value(state.sessions).map_err(io::Error::other)?,
+        }))
     }
 
     pub(super) fn save(&self, state: &mut State) -> io::Result<()> {
-        let temp = self.directory.join("state.tmp");
-        // An interrupted write may have left an incomplete temporary file.
-        if let Err(e) = fs::remove_file(&temp)
-            && e.kind() != io::ErrorKind::NotFound
-        {
-            return Err(e);
+        self.writer.finish()?;
+        // Bootstrap legacy stores before requiring the journal on every open.
+        if !state.journal_required {
+            if !self.directory.join("state.json").try_exists()? {
+                checkpoint::snapshot(&self.directory, state)?;
+            }
+            create(&self.directory.join("updates.wal"), false)?.sync_all()?;
+            checkpoint::sync_directory(&self.directory)?;
+            state.journal_required = true;
         }
-        let file = create(&temp, true)?;
-        let mut writer = BufWriter::new(file);
-        serde_json::to_writer(&mut writer, &*state).map_err(io::Error::other)?;
-        writer.flush()?;
-        writer.get_ref().sync_all()?;
-        drop(writer);
-        fs::rename(temp, self.directory.join("state.json"))?;
-        #[cfg(unix)]
-        File::open(&self.directory)?.sync_all()?;
-        let file = create(&self.directory.join("updates.wal"), false)?;
-        file.set_len(0)?;
-        file.sync_all()?;
-        #[cfg(unix)]
-        File::open(&self.directory)?.sync_all()?;
+        checkpoint::snapshot(&self.directory, state)?;
+        self.writer.reset(&self.directory, state.transaction)?;
         for session in state.sessions.values_mut() {
             session.mark_saved();
         }
         Ok(())
     }
+
+    pub(super) fn failed(&self) -> bool {
+        self.writer.failed()
+    }
+}
+
+// Read the synced prefix of the journal while the live writer may append.
+// Session patches operate directly on JSON, so compaction never clones the
+// runtime's state or holds its lock while reading, serializing or syncing it.
+fn restore(dir: &Path, prefix: Option<u64>) -> io::Result<Option<State<Value>>> {
+    let bytes = match fs::read(dir.join("state.json")) {
+        Err(e)
+            if e.kind() == io::ErrorKind::NotFound && !dir.join("updates.wal").try_exists()? =>
+        {
+            return Ok(None);
+        }
+        other => other?,
+    };
+    let mut state: State<Value> = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+    drop(bytes);
+    if state.version != 1
+        || state.epoch.is_empty()
+        || state.head == u64::MAX
+        || !state.sessions.is_object()
+        || state.events.len() as u64 > state.head
+        || state
+            .events
+            .iter()
+            .rev()
+            .enumerate()
+            .any(|(i, e)| e.seq != Some(state.head - i as u64))
+    {
+        return Err(io::Error::other("invalid checkpoint"));
+    }
+    match File::open(dir.join("updates.wal")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound && !state.journal_required => {}
+        other => recover(
+            &mut state,
+            io::BufReader::new(other?.take(prefix.unwrap_or(u64::MAX))),
+        )?,
+    }
+    if state.transaction == u64::MAX || state.head == u64::MAX {
+        return Err(corrupt());
+    }
+    Ok(Some(state))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -154,7 +210,9 @@ impl Conversation {
         self.resources.take_changes();
         self.offers.take_changes();
         self.messages.take_changes();
+        self.archived.take_changes();
         self.tasks.take_changes();
+        self.finished_tasks.take_changes();
         self.trace.rows.take_changes();
         self.journal = Some(Watermark {
             fence: self.fence,
@@ -194,7 +252,9 @@ impl Conversation {
         self.leases.patches(&[id, "leases"], out);
         self.offers.patches(&[id, "offers"], out);
         self.message_patches(id, out);
+        self.archived.patches(&[id, "archived"], out);
         self.tasks.patches(&[id, "tasks"], out);
+        self.finished_tasks.patches(&[id, "finished_tasks"], out);
         self.resource_patches(id, out);
     }
 
@@ -283,62 +343,58 @@ impl Patch {
     }
 }
 
-impl Store {
-    fn recover(&self, mut state: State) -> io::Result<State> {
-        let file = match File::open(self.directory.join("updates.wal")) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(state),
-            other => other?,
-        };
-        let mut reader = io::BufReader::new(file);
-        let mut sessions = json!(state.sessions);
-        let mut line = Vec::new();
-        loop {
-            line.clear();
-            reader.read_until(b'\n', &mut line)?;
-            // A crash before the newline leaves only the last transaction incomplete.
-            if !line.ends_with(b"\n") {
-                break;
-            }
-            let entry: Entry = serde_json::from_slice(&line).map_err(io::Error::other)?;
-            if entry.epoch != state.epoch {
-                return Err(corrupt());
-            }
-            if entry.transaction <= state.transaction {
-                continue;
-            }
-            if state.transaction.checked_add(1) != Some(entry.transaction) {
-                return Err(corrupt());
-            }
-            for patch in entry.changes {
-                patch.apply(&mut sessions)?;
-            }
-            for event in entry.events {
-                state.head = state.head.checked_add(1).ok_or_else(corrupt)?;
-                if event.seq != Some(state.head) {
-                    return Err(corrupt());
-                }
-                state.events.push_back(event);
-            }
-            if entry.retained > state.events.len() {
-                return Err(corrupt());
-            }
-            state.events.drain(..state.events.len() - entry.retained);
-            state.transaction = entry.transaction;
+fn recover(state: &mut State<Value>, mut reader: impl BufRead) -> io::Result<()> {
+    let checkpoint = state.transaction;
+    let mut previous: Option<u64> = None;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        reader.read_until(b'\n', &mut line)?;
+        // A crash before the newline leaves only the last transaction incomplete.
+        if !line.ends_with(b"\n") {
+            break;
         }
-        state.sessions = serde_json::from_value(sessions).map_err(io::Error::other)?;
-        Ok(state)
+        let entry: Entry = serde_json::from_slice(&line).map_err(io::Error::other)?;
+        if entry.epoch != state.epoch
+            || entry.transaction == 0
+            || previous.is_some_and(|last| last.checked_add(1) != Some(entry.transaction))
+        {
+            return Err(corrupt());
+        }
+        previous = Some(entry.transaction);
+        if entry.transaction <= checkpoint {
+            continue;
+        }
+        if state.transaction.checked_add(1) != Some(entry.transaction) {
+            return Err(corrupt());
+        }
+        for patch in entry.changes {
+            patch.apply(&mut state.sessions)?;
+        }
+        for event in entry.events {
+            state.head = state.head.checked_add(1).ok_or_else(corrupt)?;
+            if event.seq != Some(state.head) {
+                return Err(corrupt());
+            }
+            state.events.push_back(event);
+        }
+        if entry.retained > state.events.len() {
+            return Err(corrupt());
+        }
+        state.events.drain(..state.events.len() - entry.retained);
+        state.transaction = entry.transaction;
     }
+    Ok(())
+}
 
+impl Store {
     pub(super) fn append(
         &self,
         state: &mut State,
         events: &[Event],
         session_id: Option<&str>,
     ) -> io::Result<()> {
-        let path = self.directory.join("updates.wal");
-        if state.transaction.is_multiple_of(64) || path.metadata()?.len() > 4 * 1024 * 1024 {
-            return self.save(state);
-        }
+        let start = Instant::now();
         let mut changes = Vec::new();
         // On any I/O failure the runtime fails closed until recovery, so we
         // can drain the dirty keys here without retaining a rollback copy.
@@ -363,17 +419,71 @@ impl Store {
         };
         let mut line = serde_json::to_vec(&entry).map_err(io::Error::other)?;
         line.push(b'\n');
-        let mut options = OpenOptions::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NOFOLLOW);
+        let (sync, checkpoint) = self
+            .writer
+            .append(&self.directory, state.transaction, &line)?;
+        if let Some(id) = session_id {
+            let timings = &mut state.sessions.get_mut(id).unwrap().timings;
+            if timings.samples.len() >= 256 {
+                timings.samples.pop_front();
+            }
+            timings.samples.push_back(Sample {
+                lock_wait: timings.lock_wait,
+                total: start.elapsed(),
+                sync,
+                bytes: line.len(),
+                checkpoint,
+            });
         }
-        let mut file = options.append(true).open(path)?;
-        file.write_all(&line)?;
-        file.sync_data()
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests;
+
+// Local observations only. Never persist timing samples or expose another
+// session's WAL volume, transaction numbers, or checkpoint contents.
+#[derive(Default)]
+pub(super) struct Timings {
+    pub(super) lock_wait: Duration,
+    samples: VecDeque<Sample>,
+}
+
+struct Sample {
+    lock_wait: Duration,
+    total: Duration,
+    sync: Duration,
+    bytes: usize,
+    checkpoint: bool,
+}
+
+impl Timings {
+    pub(super) fn summary(&self) -> Value {
+        fn stats(mut values: Vec<u64>) -> Value {
+            if values.is_empty() {
+                return Value::Null;
+            }
+            values.sort_unstable();
+            let n = values.len();
+            json!({"samples":n,"p50":values[n/2],"p99":values[(n*99).div_ceil(100)-1],"max":values[n-1]})
+        }
+        let samples = &self.samples;
+        let commit = |checkpoint| {
+            stats(
+                samples
+                    .iter()
+                    .filter(|s| s.checkpoint == checkpoint)
+                    .map(|s| s.total.as_micros() as u64)
+                    .collect(),
+            )
+        };
+        json!({
+            "lock_wait_us": stats(samples.iter().map(|s|s.lock_wait.as_micros() as u64).collect()),
+            "wal_bytes":stats(samples.iter().map(|s|s.bytes as u64).collect()),
+            "sync_us":stats(samples.iter().map(|s|s.sync.as_micros() as u64).collect()),
+            "append_us":commit(false),
+            "checkpoint_requested_us":commit(true)
+        })
+    }
+}

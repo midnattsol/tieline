@@ -78,7 +78,7 @@ mod cli {
         let root = std::env::temp_dir().join(format!("tieline-inspect-{}", std::process::id()));
         let path = root.join("tieline/fixture.sock");
         let mut cfg = ServerConfig::new(&path).with_event_bus(EventBus::with_history(10));
-        cfg.max_line_bytes = 4096;
+        cfg.max_line_bytes = 1024 * 1024;
         let mut m = Manifest::new("fixture", "1", vec![]);
         m.set_capabilities(&cfg.capabilities()).unwrap();
         let server = Server::bind(cfg, move |r| {

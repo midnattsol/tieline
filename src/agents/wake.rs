@@ -60,17 +60,17 @@ impl Runtime {
             return Err(invalid("wake requires history"));
         }
         if filter.epoch != state.epoch {
-            return Err(invalid("stream reset"));
+            return Err(Response::resume_error("stream reset", "stream_reset"));
         }
         loop {
             wait.check_cancelled()?;
-            if state.failed {
+            if self.failed(&state) {
                 return Err(unavailable());
             }
             // One edge covers the entire burst. Check the newest frames first.
             let ready = state
                 .events_after(cursor)
-                .ok_or_else(|| invalid("cursor outside retained history"))?
+                .ok_or_else(|| state.cursor_error(cursor))?
                 .rev()
                 .any(|frame| {
                     let Some(topic) = frame.event.strip_prefix(&prefix) else {

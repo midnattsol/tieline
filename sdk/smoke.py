@@ -12,10 +12,11 @@ BIN = ROOT / "target/debug/tieline"
 
 
 @contextmanager
-def serve(path, state):
-    credentials = [dict(session_id="test", agent=agent, token=agent)
-                   for agent in ("alice", "bob")]
-    daemon = subprocess.Popen([BIN, "serve", path, state],
+def serve(path, state, *, credentials=None, binary=None):
+    if credentials is None:
+        credentials = [dict(session_id="test", agent=agent, token=agent)
+                       for agent in ("alice", "bob")]
+    daemon = subprocess.Popen([binary or BIN, "serve", path, state],
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     try:
         daemon.stdin.write(json.dumps(credentials).encode())

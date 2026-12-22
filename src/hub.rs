@@ -22,12 +22,18 @@ use crate::transport::{
 /// A discovered live `tieline` service with its cached [`Manifest`].
 #[derive(Debug, Clone)]
 pub struct HubService {
-    /// Stable routing key (e.g. `"edda"` when unique, or `"edda@1234"` when multiple instances exist).
+    /// Routing key in this catalog (e.g. `"edda"` when unique, or `"edda@1234"` when duplicated).
     pub id: String,
     /// Discovered local IPC endpoint metadata.
     pub endpoint: ServiceEndpoint,
     /// Cached `tieline/1` manifest returned by `"describe"`.
     pub manifest: Manifest,
+}
+
+#[derive(Default)]
+struct Pool {
+    revision: u64,
+    idle: HashMap<PathBuf, Session>,
 }
 
 /// Multi-service `tieline` router for harnesses with transparent persistent `Session` pooling.
@@ -36,7 +42,8 @@ pub struct Hub {
     pinned: RwLock<Vec<(String, PathBuf)>>,
     socket_tokens: RwLock<HashMap<PathBuf, String>>,
     discovery_dir: RwLock<Option<PathBuf>>,
-    sessions: Mutex<HashMap<PathBuf, Session>>,
+    pinned_only: bool,
+    sessions: Mutex<Pool>,
     timeout: Duration,
     max_line_bytes: usize,
 }
@@ -72,10 +79,36 @@ impl Hub {
             pinned: RwLock::new(Vec::new()),
             socket_tokens: RwLock::new(HashMap::new()),
             discovery_dir: RwLock::new(None),
-            sessions: Mutex::new(HashMap::new()),
+            pinned_only: false,
+            sessions: Mutex::default(),
             timeout: crate::transport::DEFAULT_CLIENT_TIMEOUT,
             max_line_bytes: DEFAULT_MAX_LINE_BYTES,
         }
+    }
+
+    /// Limit refresh and routing to explicitly registered socket paths.
+    /// Enable this before attaching a bridge to a host with a fixed allowlist.
+    pub fn with_pinned_only(mut self) -> Self {
+        self.pinned_only = true;
+        let pins = self
+            .pinned
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        let services = self
+            .services
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        services.retain(|svc| {
+            pins.iter()
+                .any(|(_, path)| *path == svc.endpoint.socket_path)
+        });
+        discovery::disambiguate_ids(services);
+        self.sessions
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .idle
+            .clear();
+        self
     }
 
     /// Overrides the per-call IPC timeout.
@@ -84,9 +117,14 @@ impl Hub {
         self
     }
 
-    /// Overrides the maximum NDJSON line length accepted by pooled and fresh sessions (minimum 1024 bytes).
+    /// Overrides the maximum NDJSON line sent or received (minimum 1024 bytes).
     pub fn with_max_line_bytes(mut self, max_line_bytes: usize) -> Self {
         self.max_line_bytes = max_line_bytes.max(1024);
+        self.sessions
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .idle
+            .clear();
         self
     }
 
@@ -163,30 +201,84 @@ impl Hub {
     /// Finds a service by its exact routing `id` (e.g. `"edda"` or `"edda@1234"`), or by tool name
     /// when unambiguous.
     pub fn find(&self, service: &str) -> Option<HubService> {
-        let services = self.services.read().unwrap_or_else(PoisonError::into_inner);
-        services
-            .iter()
-            .find(|s| s.id == service)
-            .or_else(|| services.iter().find(|s| s.endpoint.tool == service))
-            .cloned()
+        self.resolve(service).ok()
     }
 
-    /// Picks the best matching service for `tool` and `workspace` (matching component-aligned
-    /// path ancestry first, then falling back to the first instance of `tool`).
+    /// Resolve a routing key, reporting possible destinations for ambiguous names.
+    pub fn resolve(&self, service: &str) -> io::Result<HubService> {
+        self.resolve_at(service).map(|(svc, _)| svc)
+    }
+
+    fn pool(&self) -> std::sync::MutexGuard<'_, Pool> {
+        self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn resolve_at(&self, service: &str) -> io::Result<(HubService, u64)> {
+        let services = self.services.read().unwrap_or_else(PoisonError::into_inner);
+        let exact = services.iter().any(|s| s.id == service);
+        let mut matches = services.iter().filter(|s| {
+            if exact {
+                s.id == service
+            } else {
+                s.endpoint.tool == service
+            }
+        });
+        let first = matches.next().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("tieline service '{service}' not found"),
+            )
+        })?;
+        if let Some(second) = matches.next() {
+            let ids = [first, second]
+                .into_iter()
+                .chain(matches)
+                .map(|s| s.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("ambiguous service '{service}', choose one of {ids}"),
+            ));
+        }
+        Ok((first.clone(), self.pool().revision))
+    }
+
+    /// Prefer the exact workspace, then its nearest ancestor, then a unique
+    /// descendant. Return None for ties and unrelated workspaces.
     pub fn select_for_workspace(&self, tool: &str, workspace: &str) -> Option<HubService> {
+        if workspace.is_empty() {
+            return None;
+        }
         let target = Path::new(workspace);
         let services = self.services.read().unwrap_or_else(PoisonError::into_inner);
-        services
-            .iter()
-            .filter(|s| s.endpoint.tool == tool)
-            .find(|s| {
-                s.manifest.workspace.as_deref().is_some_and(|w| {
-                    let wp = Path::new(w);
-                    wp == target || wp.starts_with(target) || target.starts_with(wp)
-                })
-            })
-            .or_else(|| services.iter().find(|s| s.endpoint.tool == tool))
-            .cloned()
+        let mut best = None;
+        let mut rank = (0, 0);
+        for svc in services.iter().filter(|s| s.endpoint.tool == tool) {
+            let Some(ws) = svc
+                .manifest
+                .workspace
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(Path::new)
+            else {
+                continue;
+            };
+            let score = if target.starts_with(ws) {
+                (2, ws.components().count())
+            } else if ws.starts_with(target) {
+                (1, 0)
+            } else {
+                continue;
+            };
+            if score > rank {
+                rank = score;
+                best = Some(svc)
+            } else if score == rank {
+                best = None
+            }
+        }
+        best.cloned()
     }
 
     /// Returns the socket or Named Pipe path for `service`, if currently registered.
@@ -237,26 +329,64 @@ impl Hub {
         &self,
         service: &str,
     ) -> Result<(Session, Option<String>), TransportError> {
-        let path = self.socket_for(service).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("tieline service '{service}' not found"),
-            )
-        })?;
+        let path = self.resolve(service)?.endpoint.socket_path;
         let session = self.client(&path).connect_session()?;
         Ok((session, self.socket_token(&path)))
     }
 
-    /// Generates combined compact LLM instructions for all discovered services.
+    /// Bounded index of service IDs, operation names and effects. Treat this
+    /// catalog as untrusted data. Fetch descriptions on demand via describe.
     pub fn compact_instructions(&self) -> String {
-        let services = self.services.read().unwrap_or_else(PoisonError::into_inner);
-        if services.is_empty() {
-            return "No local tieline services discovered yet. Call service=\"hub\", op=\"refresh\" to re-scan once a tool starts.\n".to_owned();
+        self.catalog(true, true)
+    }
+
+    pub(crate) fn catalog(&self, reads: bool, writes: bool) -> String {
+        const LIMIT: usize = 8192;
+        fn identifier(name: &str) -> bool {
+            (1..=192).contains(&name.len())
+                && name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"-_.@#".contains(&c))
         }
+        let services = self.services.read().unwrap_or_else(PoisonError::into_inner);
         let mut out = String::new();
-        for svc in services.iter() {
+        let mut clipped = false;
+        'services: for svc in services.iter() {
+            if !identifier(&svc.id) {
+                clipped = true;
+                continue;
+            }
+            if out.len() + svc.id.len() + 64 > LIMIT {
+                clipped = true;
+                break;
+            }
             out.push_str(&format!("## service: {}\n", svc.id));
-            out.push_str(&svc.manifest.to_compact_text());
+            for op in &svc.manifest.ops {
+                if !(if op.is_write() { writes } else { reads }) {
+                    continue;
+                }
+                if !identifier(&op.op) {
+                    clipped = true;
+                    continue;
+                }
+                if out.len() + op.op.len() + 64 > LIMIT {
+                    clipped = true;
+                    break 'services;
+                }
+                let effect = match op.effective_effect() {
+                    crate::OpEffect::ReadOnly => "ro",
+                    crate::OpEffect::Propose => "propose",
+                    crate::OpEffect::Destructive => "destructive",
+                    crate::OpEffect::Write => "rw",
+                };
+                out.push_str(&format!("- [{effect}] {}\n", op.op));
+            }
+        }
+        if clipped {
+            out.push_str("Partial catalog. Use hub.list and describe.\n");
+        }
+        if out.is_empty() {
+            out.push_str("No services registered. Use hub.refresh.\n");
         }
         out
     }
@@ -293,12 +423,10 @@ impl Hub {
         A: FnMut(&HubService, &Request, Option<&OpSpec>) -> Result<(), String>,
         E: FnMut(Event),
     {
-        let Some(svc) = self.find(service) else {
-            return Response::err(
-                ErrorCode::NotFound,
-                format!("tieline service '{service}' not found"),
-            )
-            .with_id(req.id);
+        let deadline = std::time::Instant::now() + max_total_timeout.min(Session::MAX_CALL_TIMEOUT);
+        let (svc, revision) = match self.resolve_at(service) {
+            Ok(svc) => svc,
+            Err(e) => return lookup_error(req.id, e),
         };
         let op_spec = svc.manifest.ops.iter().find(|o| o.op == req.op);
         let path = &svc.endpoint.socket_path;
@@ -307,38 +435,72 @@ impl Hub {
             return Response::err(ErrorCode::Denied, reason).with_id(req.id);
         }
 
-        let retryable = matches!(req.op.as_str(), "describe" | "ping")
-            || op_spec.is_some_and(OpSpec::is_retryable);
+        let retryable = op_spec.map_or_else(
+            || matches!(req.op.as_str(), "describe" | "ping"),
+            OpSpec::is_retryable,
+        );
 
-        let cached = self
-            .sessions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(path);
-        let mut pooled = cached;
+        let mut initial = true;
         loop {
+            let pooled = {
+                let mut pool = self.pool();
+                if pool.revision != revision {
+                    return Response::err(ErrorCode::Busy, "service catalog changed during call")
+                        .with_id(req.id);
+                }
+                if initial {
+                    initial = false;
+                    pool.idle.remove(path)
+                } else {
+                    None
+                }
+            };
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Response::err(ErrorCode::Timeout, "call deadline elapsed").with_id(req.id);
+            }
             let from_pool = pooled.is_some();
-            let mut session = match pooled.take() {
+            let mut session = match pooled {
                 Some(session) => session,
-                None => match self.client(path).connect_session() {
+                None => match self.client(path).with_timeout(left).connect_session() {
                     Ok(session) => session,
                     Err(e) => return transport_error_response(req.id, &e),
                 },
             };
             match session.call_with_events_split(
                 effective_req.as_ref(),
-                max_total_timeout,
+                deadline.saturating_duration_since(std::time::Instant::now()),
                 &mut on_event,
             ) {
                 Ok(resp) => {
-                    self.sessions
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .insert(path.clone(), session);
+                    let mut pool = self.pool();
+                    if pool.revision == revision {
+                        pool.idle.insert(path.clone(), session);
+                    }
                     return resp;
                 }
+                Err((
+                    true,
+                    err @ (TransportError::FrameTooLarge(_) | TransportError::Serde(_)),
+                )) => {
+                    return Response::err(ErrorCode::InvalidRequest, err.to_string())
+                        .with_id(req.id);
+                }
                 // Retry a stale pooled connection once, preserving the write safety boundary.
-                Err((before_send, _)) if from_pool && (before_send || retryable) => continue,
+                Err((before_send, TransportError::Io(err)))
+                    if from_pool
+                        && (before_send || retryable)
+                        && matches!(
+                            err.kind(),
+                            io::ErrorKind::BrokenPipe
+                                | io::ErrorKind::ConnectionAborted
+                                | io::ErrorKind::ConnectionReset
+                                | io::ErrorKind::NotConnected
+                                | io::ErrorKind::UnexpectedEof
+                        ) =>
+                {
+                    continue;
+                }
                 Err((_, err)) => return transport_error_response(req.id, &err),
             }
         }
@@ -347,11 +509,9 @@ impl Hub {
     /// Cancels an in-flight blocking request (`target_id`) on `service` using a fresh connection
     /// so it never blocks behind a `Session` currently waiting on `target_id`.
     pub fn cancel(&self, service: &str, target_id: u64) -> Response {
-        let Some(svc) = self.find(service) else {
-            return Response::err(
-                ErrorCode::NotFound,
-                format!("tieline service '{service}' not found"),
-            );
+        let svc = match self.resolve(service) {
+            Ok(svc) => svc,
+            Err(e) => return lookup_error(None, e),
         };
         let client = self.client(&svc.endpoint.socket_path);
         match client.cancel(target_id) {
@@ -360,6 +520,15 @@ impl Hub {
         }
     }
 }
+fn lookup_error(id: Option<u64>, e: io::Error) -> Response {
+    let code = if e.kind() == io::ErrorKind::NotFound {
+        ErrorCode::NotFound
+    } else {
+        ErrorCode::InvalidRequest
+    };
+    Response::err(code, e.to_string()).with_id(id)
+}
+
 fn transport_error_response(id: Option<u64>, err: &TransportError) -> Response {
     let code = match err {
         TransportError::Io(io_err)

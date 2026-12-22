@@ -10,6 +10,7 @@ use std::os::unix::net::UnixStream;
 #[cfg(unix)]
 use super::{PeerCred, TransportError};
 
+#[cfg(not(windows))]
 fn socket_identity(path: &Path) -> Option<(&str, Option<u32>)> {
     let stem = path.file_name()?.to_str()?.strip_suffix(".sock")?;
     if stem == "latest" || stem.is_empty() {
@@ -20,7 +21,14 @@ fn socket_identity(path: &Path) -> Option<(&str, Option<u32>)> {
         && !pid.is_empty()
         && pid.bytes().all(|c| c.is_ascii_digit())
     {
-        return Some((tool, pid.parse().ok()));
+        return Some((
+            tool,
+            Some(
+                pid.parse::<u32>()
+                    .ok()
+                    .filter(|n| (1..=i32::MAX as u32).contains(n))?,
+            ),
+        ));
     }
     Some((stem, None))
 }
@@ -125,6 +133,7 @@ pub fn verify_peer_credentials(stream: &UnixStream) -> Result<PeerCred, Transpor
 }
 
 /// Standard shared runtime directory for `tieline` service discovery (`$XDG_RUNTIME_DIR/tieline`).
+#[cfg(not(windows))]
 pub fn tieline_runtime_dir() -> PathBuf {
     if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
         return PathBuf::from(xdg).join("tieline");
@@ -134,6 +143,12 @@ pub fn tieline_runtime_dir() -> PathBuf {
     #[cfg(not(unix))]
     let uid = 0u32;
     std::env::temp_dir().join(format!("tieline-{uid}"))
+}
+
+/// Local Windows named pipe namespace.
+#[cfg(windows)]
+pub fn tieline_runtime_dir() -> PathBuf {
+    PathBuf::from(r"\\.\pipe\")
 }
 
 /// Returns the canonical Windows Named Pipe path for a `tieline` tool instance.
@@ -155,6 +170,17 @@ pub fn discover_services() -> Vec<ServiceEndpoint> {
 }
 
 /// Discovers live `tieline` services registered inside `dir` (filtering out stale dead sockets).
+#[cfg(windows)]
+pub fn discover_services_in(dir: &Path) -> Vec<ServiceEndpoint> {
+    if dir == tieline_runtime_dir() {
+        super::windows::discover()
+    } else {
+        Vec::new()
+    }
+}
+
+/// Discovers service sockets registered inside `dir`.
+#[cfg(not(windows))]
 pub fn discover_services_in(dir: &Path) -> Vec<ServiceEndpoint> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -167,6 +193,13 @@ pub fn discover_services_in(dir: &Path) -> Vec<ServiceEndpoint> {
         };
         #[cfg(unix)]
         {
+            use std::os::unix::fs::{FileTypeExt, MetadataExt};
+            if !path
+                .symlink_metadata()
+                .is_ok_and(|m| m.file_type().is_socket() && m.uid() == unsafe { libc::geteuid() })
+            {
+                continue;
+            }
             if let Some(p) = pid {
                 // Zero-connect kernel PID liveness check avoids waking server worker threads.
                 let alive = unsafe { libc::kill(p as libc::pid_t, 0) } == 0
@@ -174,7 +207,7 @@ pub fn discover_services_in(dir: &Path) -> Vec<ServiceEndpoint> {
                 if !alive {
                     continue;
                 }
-            } else if UnixStream::connect(&path).is_err() {
+            } else if super::unix::connect(&path, std::time::Duration::from_millis(25)).is_err() {
                 continue;
             }
         }
@@ -226,7 +259,9 @@ pub fn prune_stale_sockets_in(dir: &Path) -> usize {
             }
             let dead = unsafe { libc::kill(pid as libc::pid_t, 0) } != 0
                 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
-            if dead && std::fs::remove_file(&path).is_ok() {
+            if dead
+                && super::server::recover_endpoint(&path, (meta.dev(), meta.ino())).unwrap_or(false)
+            {
                 pruned += 1;
             }
         }
